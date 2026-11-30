@@ -2,13 +2,17 @@ const path = require("path");
 const { Construct } = require("constructs");
 const { LambdaConstruct } = require("../../../lib/helpers/base-lambda");
 const apigw = require("aws-cdk-lib/aws-apigateway");
+const cloudwatch = require("aws-cdk-lib/aws-cloudwatch");
+const { SnsAction } = require("aws-cdk-lib/aws-cloudwatch-actions");
 const events = require("aws-cdk-lib/aws-events");
 const targets = require("aws-cdk-lib/aws-events-targets");
 const iam = require("aws-cdk-lib/aws-iam");
 const lambda = require("aws-cdk-lib/aws-lambda");
 const { NodejsFunction } = require("aws-cdk-lib/aws-lambda-nodejs");
 const { Duration, Stack } = require("aws-cdk-lib");
-const { EVENT_LOG_RETENTION, addEventMetrics, eventMetricNamespace } = require("../../../lib/helpers/event-metrics");
+const {
+  EVENT_LOG_RETENTION, addEventMetrics, alarmName, eventMetric, eventMetricNamespace,
+} = require("../../../lib/helpers/event-metrics");
 
 const defaults = {
   resources: {
@@ -519,10 +523,18 @@ class PublicTransactionsConstruct extends LambdaConstruct {
   }
 }
 
+// Credential sets the gateway check signs in with, by environment variable holding each secret's path.
+const GATEWAY_SECRET_ENV = [
+  'ADMIN_MERCHANT_ID_SECRET', 'ADMIN_PAYMENTS_API_SECRET', 'PUBLIC_MERCHANT_ID_SECRET', 'PUBLIC_PAYMENTS_API_SECRET',
+];
+const GATEWAY_CHECK_MISSING_ALARM = 'payment_gateway_check_missing';
+// Period x evaluation periods may reach 7 days for periods of an hour or more; 26 h spans a daily run plus slack.
+const GATEWAY_HEARTBEAT_WINDOW = Duration.hours(26);
+
 /**
- * Scheduled Worldline check (gatewayHealth/index.js) with its event metrics and alarm. `environment`
- * holds WORLDLINE_PAYMENT_API_URL, MERCHANT_ID_SECRET and PAYMENTS_API_SECRET; `schedule` is an
- * EventBridge schedule expression; `alarmTopic` is emailed when the check fails.
+ * Scheduled Worldline check (gatewayHealth/index.js) with its event metrics and alarms. `environment`
+ * holds WORLDLINE_PAYMENT_API_URL and the GATEWAY_SECRET_ENV paths; `schedule` is an EventBridge
+ * schedule expression, at least daily; `alarmTopic` is emailed when the check fails or stops reporting.
  */
 class PaymentGatewayHealthConstruct extends Construct {
   constructor(scope, id, { functionName, environment, layers, schedule, eventAlarms, alarmTopic }) {
@@ -540,10 +552,29 @@ class PaymentGatewayHealthConstruct extends Construct {
     });
     this.function.addToRolePolicy(new iam.PolicyStatement({
       actions: ['secretsmanager:GetSecretValue'],
-      resources: [secretArn(this, environment.MERCHANT_ID_SECRET), secretArn(this, environment.PAYMENTS_API_SECRET)],
+      resources: GATEWAY_SECRET_ENV.map((name) => secretArn(this, environment[name])),
     }));
-    addEventMetrics(this.function, eventMetricNamespace(Stack.of(this).getDeploymentName()),
+    const namespace = eventMetricNamespace(Stack.of(this).getDeploymentName());
+    addEventMetrics(this.function, namespace,
       ['payment_gateway_healthy', 'payment_gateway_unhealthy'], eventAlarms || {}, { alarmTopic });
+    const missing = new cloudwatch.MathExpression({
+      expression: 'FILL(healthy, 0) + FILL(unhealthy, 0)',
+      usingMetrics: {
+        healthy: eventMetric(namespace, 'payment_gateway_healthy'),
+        unhealthy: eventMetric(namespace, 'payment_gateway_unhealthy'),
+      },
+      period: GATEWAY_HEARTBEAT_WINDOW,
+    }).createAlarm(this, 'CheckMissingAlarm', {
+      alarmName: alarmName(namespace, GATEWAY_CHECK_MISSING_ALARM),
+      alarmDescription: `Neither payment_gateway_healthy nor payment_gateway_unhealthy logged in ${GATEWAY_HEARTBEAT_WINDOW.toHours()} hours: `
+        + 'the Worldline check did not run or died before its verdict. Check the function\'s schedule rule, '
+        + 'its log group for errors or timeouts, and its metric filters.',
+      threshold: 1,
+      evaluationPeriods: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+    });
+    if (alarmTopic) missing.addAlarmAction(new SnsAction(alarmTopic));
     new events.Rule(this, 'Schedule', {
       schedule: events.Schedule.expression(schedule),
       targets: [new targets.LambdaFunction(this.function)],
@@ -553,6 +584,7 @@ class PaymentGatewayHealthConstruct extends Construct {
 
 module.exports = {
   AdminTransactionsConstruct,
+  GATEWAY_CHECK_MISSING_ALARM,
   PaymentGatewayHealthConstruct,
   PublicTransactionsConstruct,
   PAYMENT_POST_EVENTS,
