@@ -1,8 +1,14 @@
+const path = require("path");
+const { Construct } = require("constructs");
 const { LambdaConstruct } = require("../../../lib/helpers/base-lambda");
 const apigw = require("aws-cdk-lib/aws-apigateway");
+const events = require("aws-cdk-lib/aws-events");
+const targets = require("aws-cdk-lib/aws-events-targets");
 const iam = require("aws-cdk-lib/aws-iam");
+const lambda = require("aws-cdk-lib/aws-lambda");
+const { NodejsFunction } = require("aws-cdk-lib/aws-lambda-nodejs");
 const { Duration, Stack } = require("aws-cdk-lib");
-const { EVENT_LOG_RETENTION } = require("../../../lib/helpers/event-metrics");
+const { EVENT_LOG_RETENTION, addEventMetrics, eventMetricNamespace } = require("../../../lib/helpers/event-metrics");
 
 const defaults = {
   resources: {
@@ -513,8 +519,41 @@ class PublicTransactionsConstruct extends LambdaConstruct {
   }
 }
 
+/**
+ * Scheduled Worldline check (gatewayHealth/index.js) with its event metrics and alarm. `environment`
+ * holds WORLDLINE_PAYMENT_API_URL, MERCHANT_ID_SECRET and PAYMENTS_API_SECRET; `schedule` is an
+ * EventBridge schedule expression; `alarmTopic` is emailed when the check fails.
+ */
+class PaymentGatewayHealthConstruct extends Construct {
+  constructor(scope, id, { functionName, environment, layers, schedule, eventAlarms, alarmTopic }) {
+    super(scope, id);
+    this.function = new NodejsFunction(this, 'Function', {
+      functionName,
+      entry: path.join(__dirname, 'gatewayHealth/index.js'),
+      handler: 'handler',
+      runtime: lambda.Runtime.NODEJS_22_X,
+      bundling: { externalModules: ['aws-sdk', '/opt/*'] },
+      environment,
+      layers,
+      // Outlasts the 10 s status page timeout, so a hung page still logs its verdict.
+      ...PAYMENT_LAMBDA_PROPS,
+    });
+    this.function.addToRolePolicy(new iam.PolicyStatement({
+      actions: ['secretsmanager:GetSecretValue'],
+      resources: [secretArn(this, environment.MERCHANT_ID_SECRET), secretArn(this, environment.PAYMENTS_API_SECRET)],
+    }));
+    addEventMetrics(this.function, eventMetricNamespace(Stack.of(this).getDeploymentName()),
+      ['payment_gateway_healthy', 'payment_gateway_unhealthy'], eventAlarms || {}, { alarmTopic });
+    new events.Rule(this, 'Schedule', {
+      schedule: events.Schedule.expression(schedule),
+      targets: [new targets.LambdaFunction(this.function)],
+    });
+  }
+}
+
 module.exports = {
   AdminTransactionsConstruct,
+  PaymentGatewayHealthConstruct,
   PublicTransactionsConstruct,
   PAYMENT_POST_EVENTS,
   PAYMENT_RECONCILE_EVENTS,
