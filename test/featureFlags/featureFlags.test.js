@@ -14,6 +14,8 @@ const { handler: publicGet } = require('../../src/handlers/featureFlags/GET/publ
 
 const REF = 'reference-data';
 const superadmin = { principalId: 'sub-boss', permissions: JSON.stringify({ superadmin: 'superadmin' }) };
+const superadminRole = { principalId: 'sub-root', role: 'superadmin', permissions: JSON.stringify({ superadmin: 'superadmin' }) };
+const hqAdmin = { principalId: 'sub-hq', role: 'hqAdmin', permissions: JSON.stringify({ superadmin: 'superadmin' }) };
 const staff = { principalId: 'sub-staff', permissions: JSON.stringify({ bcparks_7: 'staff' }) };
 const put = (body, authorizer = superadmin) => ({ httpMethod: 'PUT', body: JSON.stringify(body), requestContext: { authorizer } });
 const data = (res) => JSON.parse(res.body).data;
@@ -37,11 +39,68 @@ describe('PUT /feature-flags', () => {
     expect(mockDb.get(REF, 'config', 'featureFlags')).toMatchObject({ flags: { enablePayments: false, waitingRoom: true }, version: 5 });
   });
 
-  it('writes the audit entry under the caller', async () => {
-    await putHandler(put({ flags: { enablePayments: false } }), {});
+  it('writes the audit entry under the caller, with their role and the old and new flags', async () => {
+    mockDb.put(REF, { pk: 'config', sk: 'featureFlags', flags: { enablePayments: true }, version: 1 });
+    await putHandler(put({ flags: { enablePayments: false } }, superadminRole), {});
 
     const [entry] = mockDb.all('audit');
-    expect(entry).toMatchObject({ pk: 'sub-boss', gsipk: 'entity::featureFlags', operation: 'FEATURE_FLAGS_UPDATE' });
+    expect(entry).toMatchObject({
+      pk: 'sub-root', gsipk: 'entity::featureFlags', operation: 'FEATURE_FLAGS_UPDATE',
+      metadata: { userId: 'sub-root', role: 'superadmin', previousFlags: { enablePayments: true }, newFlags: { enablePayments: false } },
+    });
+  });
+
+  describe('the payment flag', () => {
+    const stored = (enablePayments) => mockDb.put(REF, { pk: 'config', sk: 'featureFlags', flags: { enablePayments }, version: 2 });
+
+    it('lets HQ Admin save other flags when enablePayments matches the stored value', async () => {
+      stored(false);
+      const res = await putHandler(put({ flags: { enablePayments: false, waitingRoom: true } }, hqAdmin), {});
+      expect(res.statusCode).toBe(200);
+      expect(mockDb.get(REF, 'config', 'featureFlags').flags).toEqual({ enablePayments: false, waitingRoom: true });
+    });
+
+    it('compares HQ Admin against payments on when no flags record exists', async () => {
+      expect((await putHandler(put({ flags: { enablePayments: true } }, hqAdmin), {})).statusCode).toBe(200);
+    });
+
+    it.each([
+      ['changes it', { enablePayments: true }],
+      ['leaves it out', { waitingRoom: true }],
+    ])('refuses HQ Admin when the PUT %s, and saves nothing', async (_, flags) => {
+      stored(false);
+      const res = await putHandler(put({ flags }, hqAdmin), {});
+      expect(res.statusCode).toBe(403);
+      expect(mockDb.get(REF, 'config', 'featureFlags')).toMatchObject({ flags: { enablePayments: false }, version: 2 });
+      expect(mockDb.all('audit')).toEqual([]);
+    });
+
+    it.each([
+      ['the Superadmin role', superadminRole],
+      ['a legacy superadmin record without a role', superadmin],
+    ])('lets %s change it', async (_, caller) => {
+      stored(false);
+      expect((await putHandler(put({ flags: { enablePayments: true } }, caller), {})).statusCode).toBe(200);
+      expect(mockDb.get(REF, 'config', 'featureFlags').flags.enablePayments).toBe(true);
+    });
+  });
+
+  it('returns 409 and saves nothing when another update lands between the read and the write', async () => {
+    mockDb.put(REF, { pk: 'config', sk: 'featureFlags', flags: { enablePayments: true }, version: 4 });
+    const send = mockDb.send;
+    mockDb.send = async (cmd) => {
+      const res = await send(cmd);
+      if (cmd.constructor.name === 'GetItemCommand') {
+        mockDb.put(REF, { pk: 'config', sk: 'featureFlags', flags: { enablePayments: false }, version: 5 });
+      }
+      return res;
+    };
+
+    const res = await putHandler(put({ flags: { enablePayments: true, waitingRoom: true } }, superadminRole), {});
+
+    expect(res.statusCode).toBe(409);
+    expect(mockDb.get(REF, 'config', 'featureFlags')).toMatchObject({ flags: { enablePayments: false }, version: 5 });
+    expect(mockDb.all('audit')).toEqual([]);
   });
 
   it('starts at version 1 when no flags record exists', async () => {
