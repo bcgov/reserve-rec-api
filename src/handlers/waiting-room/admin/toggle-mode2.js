@@ -49,9 +49,9 @@ function buildViewerFnCode(active, prefix) {
       `           || uri === '${p}/payment-retry';`,
       '  var cookies = request.cookies;',
       "  if (gated && !(cookies['bcparks-admission'] && cookies['bcparks-admission'].value)) {",
-      `    request.uri = '${p}/waitingroom.html';`,
-      "    request.querystring = 'returnUrl=' + encodeURIComponent(uri);",
-      '    return request;',
+      // Redirect (not rewrite) so the browser URL ends in waitingroom.html;
+      // waitingroom.js derives its API base from that path.
+      `    return { statusCode: 302, statusDescription: 'Found', headers: { location: { value: '${p}/waitingroom.html?returnUrl=' + encodeURIComponent(uri) } } };`,
       '  }',
     );
   }
