@@ -490,6 +490,11 @@ async function fetchFacilities(
     }
   });
 
+  // Effective role for this collection. Default (unauthenticated / public)
+  // callers must not see draft (isVisible:false) records; staff+ still do.
+  const role = effectiveCollectionRole(authContext, collectionId);
+  const onlyVisible = role === "default";
+
   if (facilityType && facilityId) {
     res = await getFacilityByFacilityId(
       collectionId,
@@ -498,12 +503,9 @@ async function fetchFacilities(
       queryParams?.fetchActivities || false,
       queryParams?.fetchGeozones || false,
     );
+    // A draft opened by URL is treated as not found, like a soft-deleted one.
+    if (onlyVisible && res?.isVisible === false) res = null;
   }
-
-  // Effective role for this collection. Default (unauthenticated / public)
-  // callers must not see draft (isVisible:false) records; staff+ still do.
-  const role = effectiveCollectionRole(authContext, collectionId);
-  const onlyVisible = role === "default";
 
   if (facilityType && !facilityId) {
     res = await getFacilitiesByFacilityType(
