@@ -33,12 +33,11 @@ Located in: `ses-test-emails.txt` (not committed)
 3. Nan.1.Yang@gov.bc.ca
 4. Pavel.Ganapolsky@gov.bc.ca
 5. Meredith.Olsen-Maier@gov.bc.ca
-6. Cameron.Pettit@gov.bc.ca
-7. Christopher.Walsh@gov.bc.ca
-8. Manuji.Samara@gov.bc.ca
-9. David.Claveau@gov.bc.ca
-10. Winnie.1.Ho@gov.bc.ca
-11. Kimia.C.Abhar@gov.bc.ca
+6. Christopher.Walsh@gov.bc.ca
+7. Manuji.Samara@gov.bc.ca
+8. David.Claveau@gov.bc.ca
+9. Winnie.1.Ho@gov.bc.ca
+10. Kimia.C.Abhar@gov.bc.ca
 
 **Action Required**: Each person must click the verification link in their AWS SES verification email.
 
@@ -276,16 +275,6 @@ aws sesv2 get-account \
 ### Issue: Lambda timeout
 **Cause**: Lambda exceeded 3-minute timeout
 **Solution**: Check CloudWatch logs for bottleneck (S3 read, SES send, etc.)
-
-## Integration with Worldline Payment System
-
-The email dispatch system is integrated with the Worldline payment notification handler:
-
-**File**: `src/handlers/worldlineNotification/constructs.js`
-
-When a payment is successful, the handler sends a message to the email queue to trigger receipt emails.
-
-**Note**: There's a potential issue with `AWS_REGION` environment variable in the Worldline handler that may need fixing later (user requested no changes during setup).
 
 ## Next Steps After Testing
 

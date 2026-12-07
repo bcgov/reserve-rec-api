@@ -286,16 +286,6 @@ function removeFields(obj, fields) {
 }
   
 /**
- * Filter and sanitize the response for user role
- *
- * @param {Object} res - response data object from dynamo query
- * @param {String} role - user role which is used for removing items
- * @param {Object} ROLE_BASED_FILTERS - object of roles with an array of attributes that
- *                                      need to be removed
- *
- * @returns {Object} Filtered response data object
- */
-/**
  * Resolves the effective response-filtering role for a user against a specific
  * collection. Superadmin permissions live at the top level of authContext.permissions
  * (`{ superadmin: 'superadmin' }`) — without this helper, a per-collection lookup
@@ -310,31 +300,164 @@ function effectiveCollectionRole(authContext, collectionId) {
   if (authContext?.permissions?.['superadmin'] === 'superadmin') {
     return 'superadmin';
   }
-  return authContext?.permissions?.[collectionId] ?? 'default';
+  const tier = authContext?.permissions?.[collectionId];
+  return Object.hasOwn(TIER_RANK, tier ?? '') ? tier : 'default';
 }
 
+/**
+ * Filter and sanitize the response for user role
+ *
+ * @param {Object} res - a single item, an array of items, or a list result `{ items, lastEvaluatedKey }`
+ * @param {String} role - user role which is used for removing items
+ * @param {Object} ROLE_BASED_FILTERS - object of roles with an array of attributes that
+ *                                      need to be removed
+ *
+ * @returns {Object} Filtered response data object
+ */
 function filterByRole(res, role = 'default', ROLE_BASED_FILTERS) {
   // Return the response as-is for superadmin
   if (role === 'superadmin') {
     return res
   }
 
-  // Determine the fields to remove by role, e.g. "adminNotes" 
+  // Determine the fields to remove by role, e.g. "adminNotes"
   // No role means user gets default role (least privilege)
   const fieldsToFilter = ROLE_BASED_FILTERS[role] ?? ROLE_BASED_FILTERS.default;
-  
-  // Use helper function to sanitize the res object with allowed items
-  const sanitizedRes = Array.isArray(res) 
-    ? res.map((obj) => removeFields(obj, fieldsToFilter)) 
-    : removeFields(res, fieldsToFilter);
+  const strip = (obj) => removeFields(obj, fieldsToFilter);
 
-  return sanitizedRes;
+  if (Array.isArray(res)) return res.map(strip);
+  if (Array.isArray(res?.items)) return { ...res, items: res.items.map(strip) };
+  return strip(res);
+}
+
+// Superadmin is not a rank: it comes only from the permissions.superadmin key.
+const TIER_RANK = { limited: 1, staff: 2 };
+
+// True when the held tier is the required tier or a higher one; unknown tiers never qualify.
+function meetsTier(heldTier, requiredTier) {
+  if (!Object.hasOwn(TIER_RANK, heldTier ?? '') || !Object.hasOwn(TIER_RANK, requiredTier ?? '')) return false;
+  return TIER_RANK[heldTier] >= TIER_RANK[requiredTier];
+}
+
+// Admin roles, least to most access (#682). Park Operator and Park Staff are scoped to facilities.
+const ROLE_RANK = { parkStaff: 1, parkOperator: 2, hqAdmin: 3, superadmin: 4 };
+const SCOPED_ROLES = ['parkStaff', 'parkOperator'];
+// The legacy tier a record without `role` needs for a role check; hqAdmin and up have none.
+const ROLE_LEGACY_TIER = { parkStaff: 'limited', parkOperator: 'staff' };
+const MAX_REQUESTED_FACILITY_KEYS = 100;
+const FACILITY_KEY = /^[^:]+::[^:]+::[^:]+$/;
+
+const refuse = (message, code = 403) => new Exception(`Unauthorized: ${message}`, { code });
+// One parse per request, shared by every helper.
+const parsedContexts = new WeakMap();
+
+/**
+ * The admin authorizer's context, parsed once: { sub, role, permissions, facilities }.
+ * `role` is null for a record without one; `facilities` is the key list for Park Operator
+ * and Park Staff, null otherwise. A malformed value is refused with 401.
+ */
+function adminContext(event) {
+  if (process.env.AWS_SAM_LOCAL === 'true') {
+    return { sub: 'local-dev', role: 'superadmin', permissions: { superadmin: 'superadmin' }, facilities: null };
+  }
+  if (event && parsedContexts.has(event)) return parsedContexts.get(event);
+  const authorizer = event?.requestContext?.authorizer || {};
+  let context;
+  try {
+    const role = authorizer.role || null;
+    const facilities = SCOPED_ROLES.includes(role) ? JSON.parse(authorizer.facilities) : null;
+    if (facilities && !(Array.isArray(facilities) && facilities.every((key) => typeof key === 'string'))) throw new Error();
+    if (SCOPED_ROLES.includes(role) && !facilities) throw new Error();
+    context = {
+      sub: authorizer.principalId || event?.requestContext?.claims?.sub,
+      role,
+      permissions: JSON.parse(authorizer.permissions || '{}'),
+      facilities,
+    };
+  } catch {
+    logger.warn('Could not parse the admin authorizer context');
+    throw new Exception('Unauthorized - Invalid permissions format', { code: 401 });
+  }
+  if (event) parsedContexts.set(event, context);
+  return context;
+}
+
+// null = every facility (Superadmin and HQ Admin); otherwise the caller's keys, maybe none.
+function permittedFacilityKeys(authContext) {
+  if (authContext?.permissions?.superadmin === 'superadmin') return null;
+  return Array.isArray(authContext?.facilities) ? authContext.facilities : [];
+}
+
+function meetsRole(context, minRole) {
+  return Object.hasOwn(ROLE_RANK, minRole) && ROLE_RANK[context.role] >= ROLE_RANK[minRole];
+}
+
+/** Refuses (403) a caller whose role is below `minRole`. A record without `role` never passes. */
+function requireRole(event, minRole) {
+  const context = adminContext(event);
+  if (!meetsRole(context, minRole)) throw refuse(`requires the ${minRole} role or higher`);
+  return context;
+}
+
+// A record without `role`: the tier the role maps to, in the collection of every key.
+function legacyTierCovers(context, minRole, keys) {
+  const tier = ROLE_LEGACY_TIER[minRole];
+  return Boolean(tier) && keys.every((key) => meetsTier(context.permissions[key.split('::')[0]], tier));
+}
+
+/**
+ * For a record's own facility keys (a booking's `facilityKeys`, an activity's facilities).
+ * All-access callers (Superadmin, HQ Admin) who meet `minRole` pass before the keys are read.
+ * A scoped caller passes when any key is theirs. A record with no keys (a booking made
+ * before #712) falls back to its `collectionId`: checked on the tier of a caller without a
+ * role, refused for scoped ones. A caller without a role is refused when there is neither.
+ */
+function checkFacilityScope(event, minRole, recordKeys, collectionId = null) {
+  const context = adminContext(event);
+  if (context.role && meetsRole(context, minRole) && !permittedFacilityKeys(context)) return context;
+  if (!Array.isArray(recordKeys) || recordKeys.length === 0) {
+    if (typeof collectionId !== 'string' || !collectionId) throw refuse('the record has no facilities');
+    if (!context.role) {
+      if (!meetsTier(context.permissions[collectionId], ROLE_LEGACY_TIER[minRole])) throw refuse('no access to this collection');
+      return context;
+    }
+    if (!meetsRole(context, minRole) || permittedFacilityKeys(context)) throw refuse('no access to this record');
+    return context;
+  }
+  if (!context.role) {
+    if (!legacyTierCovers(context, minRole, recordKeys)) throw refuse('no access to this facility');
+    return context;
+  }
+  if (!meetsRole(context, minRole)) throw refuse(`requires the ${minRole} role or higher`);
+  const permitted = permittedFacilityKeys(context);
+  if (permitted && !recordKeys.some((key) => permitted.includes(key))) throw refuse('no access to this facility');
+  return context;
+}
+
+/**
+ * For a list of facility keys the caller sent. 400 unless it is a non-empty list of at most
+ * MAX_REQUESTED_FACILITY_KEYS well-formed keys; 403 unless every key is in scope.
+ */
+function checkRequestedFacilityKeys(event, minRole, requestedKeys) {
+  const context = adminContext(event);
+  if (!Array.isArray(requestedKeys) || requestedKeys.length === 0 || requestedKeys.length > MAX_REQUESTED_FACILITY_KEYS
+    || !requestedKeys.every((key) => typeof key === 'string' && FACILITY_KEY.test(key))) {
+    throw new Exception(`Invalid facility keys: send 1 to ${MAX_REQUESTED_FACILITY_KEYS} keys like collectionId::facilityType::facilityId`, { code: 400 });
+  }
+  if (!context.role) {
+    if (!legacyTierCovers(context, minRole, requestedKeys)) throw refuse('no access to one or more facilities');
+    return context;
+  }
+  if (!meetsRole(context, minRole)) throw refuse(`requires the ${minRole} role or higher`);
+  const permitted = permittedFacilityKeys(context);
+  if (permitted && !requestedKeys.every((key) => permitted.includes(key))) throw refuse('no access to one or more facilities');
+  return context;
 }
 
 /**
  * 
  * @param {Object} event - event object
- * @param {string} requiredTier - required tier ( e.g. limited, staff) required to continue
+ * @param {string} requiredTier - minimum tier ( e.g. limited, staff) required to continue
  * @param {string} collectionId - collectionId passed by endpoint
  * 
  * @returns {Object} - authContext from the event (given it passes all checks)
@@ -357,6 +480,11 @@ function checkAuthContext(event, requiredTier = null, collectionId = null) {
       sub: event.requestContext?.authorizer?.principalId || event.requestContext?.claims?.sub,
     };
 
+    // Park Operator and Park Staff only reach endpoints through the facility helpers (#682).
+    if (SCOPED_ROLES.includes(event?.requestContext?.authorizer?.role)) {
+      throw new Exception("Unauthorized: this endpoint is not open to facility-scoped roles.", { code: 403 });
+    }
+
     authContext.permissions = JSON.parse(event?.requestContext?.authorizer?.permissions || '{}');
     const isSuperAdmin = authContext.permissions['superadmin'] === 'superadmin';
 
@@ -374,17 +502,17 @@ function checkAuthContext(event, requiredTier = null, collectionId = null) {
       }
 
       // If a requiredTier is specified e.g. 'staff' for POST/PUT,
-      // verify the user's tier for this collection matches
-      if (requiredTier && authContext.permissions[colId] !== requiredTier) {
+      // verify the user's tier for this collection is at least that tier
+      if (requiredTier && !meetsTier(authContext.permissions[colId], requiredTier)) {
         throw new Exception(
           `Unauthorized: User does not have the required permission tier for this operation.`,
           { code: 403 },
         );
       }
 
-    // No collectionId — check that the user holds the required tier in at least one collection
+    // No collectionId — check that the user holds at least the required tier in one collection
     } else {
-      if (requiredTier && !Object.values(authContext.permissions).includes(requiredTier)) {
+      if (requiredTier && !Object.values(authContext.permissions).some((tier) => meetsTier(tier, requiredTier))) {
         throw new Exception(
           `Unauthorized: User does not have the required permission tier for this operation.`,
           { code: 403 },
@@ -450,6 +578,34 @@ function getHeaderValue(headers, name) {
   return key === undefined ? undefined : headers[key];
 }
 
+const REDACTED_HEADERS = ['authorization', 'x-id-token', 'cookie'];
+const REDACTED_QUERY_PARAMS = ['token'];
+
+function maskKeys(values, names) {
+  if (!values) return values;
+  return Object.fromEntries(Object.entries(values).map(([key, value]) =>
+    [key, names.includes(key.toLowerCase()) ? '[redacted]' : value]));
+}
+
+/** Headers safe to log: credentials (Authorization, X-Id-Token, Cookie) are masked. */
+function redactHeaders(headers) {
+  return maskKeys(headers, REDACTED_HEADERS);
+}
+
+/** An API Gateway or authorizer event safe to log: credentials in headers and the query string are masked. */
+function redactEvent(event) {
+  if (!event || typeof event !== 'object') return event;
+  return {
+    ...event,
+    ...(event.authorizationToken && { authorizationToken: '[redacted]' }),
+    ...(event.cookies && { cookies: '[redacted]' }),
+    headers: redactHeaders(event.headers),
+    multiValueHeaders: redactHeaders(event.multiValueHeaders),
+    queryStringParameters: maskKeys(event.queryStringParameters, REDACTED_QUERY_PARAMS),
+    multiValueQueryStringParameters: maskKeys(event.multiValueQueryStringParameters, REDACTED_QUERY_PARAMS),
+  };
+}
+
 // x-viewer-ip when set, else the address from CloudFront-Viewer-Address ("ip:port",
 // IPv6 bracketed). Header names match case-insensitively; null when neither is set.
 function getClientIp(headers) {
@@ -491,6 +647,7 @@ const Exception = class extends Error {
     this.error = errorData?.error || null;
     this.msg = message || null;
     this.data = errorData?.data || null;
+    if (errorData?.errorCode) this.errorCode = errorData.errorCode;
   }
 };
 
@@ -525,13 +682,14 @@ const calculatePartySize = function(partyInformation) {
  * @param {Function} batchWriteFn - Batch write function from dynamodb layer
  * @param {string} auditTableName - Name of the audit table
  */
-async function writeAuditLog(user, entityId, operation, metadata = {}, marshallFn, batchWriteFn, auditTableName) {
+async function writeAuditLog(user, entityId, operation, metadata = {}, marshallFn, batchWriteFn, auditTableName, failOnError = false) {
   try {
     const timestamp = new Date().toISOString();
 
     const auditRecord = marshallFn({
       pk: user,
-      sk: timestamp,
+      // The uuid keeps two writes by one user in the same millisecond from overwriting each other.
+      sk: `${timestamp}#${crypto.randomUUID()}`,
       gsipk: `entity::${entityId}`,
       gsisk: timestamp,
       operation: operation,
@@ -545,8 +703,8 @@ async function writeAuditLog(user, entityId, operation, metadata = {}, marshallF
     await batchWriteFn([auditRecord], 25, auditTableName);
     logger.debug('Audit log written', { user, entityId, operation });
   } catch (error) {
-    // Log error but don't fail the request
     logger.error('Failed to write audit log', { error: error.message, user, entityId, operation });
+    if (failOnError) throw error;
   }
 }
 
@@ -565,8 +723,18 @@ module.exports = {
   effectiveCollectionRole,
   filterByRole,
   checkAuthContext,
+  meetsTier,
+  adminContext,
+  requireRole,
+  checkFacilityScope,
+  checkRequestedFacilityKeys,
+  permittedFacilityKeys,
+  MAX_REQUESTED_FACILITY_KEYS,
   getClientIp,
+  getHeaderValue,
   getRequestClaimsFromEvent,
+  redactEvent,
+  redactHeaders,
   isoToEpoch,
   logger,
   requestIdentity,

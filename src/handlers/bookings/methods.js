@@ -14,12 +14,15 @@ const {
 const { snsPublishCommand, snsPublishSend } = require("/opt/sns");
 const { Exception, logger } = require("/opt/base");
 const { genericRefusal, refused } = require("./refusals");
+const { validateBookingDates } = require("./dates");
 const { sendConfirmationEmail, sendCancellationEmail } = require("../../../lib/handlers/emailDispatch/utils");
 const {
   getActivityByActivityId,
   getActivitiesByCollectionId,
 } = require("../activities/methods");
 const { getAndAttachNestedProperties, quickApiPutHandler, quickApiUpdateHandler } = require("../../common/data-utils");
+const { getRelationshipsByGsipk } = require("../../common/relationship-utils");
+const { facilityKeysFromLinks } = require("../../common/facility-keys");
 const {
   DEFAULT_PRICE,
   DEFAULT_TRANSACTION_FEE_PERCENT,
@@ -923,6 +926,14 @@ async function createBooking(props) {
       throw refused('not_found', `No ProductDates found for Product (CollectionID: ${collectionId}, Type: ${activityType}, ID: ${activityId}, ProductID: ${productId})`, 404);
     }
 
+    // The fetch is a string range on sk, so the dates it returns must be the dates the
+    // queue, hold and duplicate checks above were keyed on.
+    const lastDate = props.endDate || props.startDate;
+    if (!productDates.some(({ date }) => date === props.startDate)
+      || productDates.some(({ date }) => date < props.startDate || date > lastDate)) {
+      throw refused('invalid', 'The requested dates do not match the dates available for this product');
+    }
+
     // === Validate the booking request against the Product and ProductDate data ===
     await validateBookingRequest(product, productDates, props);
 
@@ -1057,6 +1068,33 @@ function createInventoryRequests(assetRef, productDates, invQuantity) {
   }
 }
 
+/**
+ * The facilities a booking covers, as `<collectionId>::<facilityType>::<facilityId>` keys.
+ * An activity with one facility or none needs no request keys (none gives `[]`); a multi-facility one must name some of its own.
+ */
+async function resolveBookingFacilityKeys({ collectionId, activityType, activityId, facilityKeys: requested }) {
+  const activity = `${collectionId}::${activityType}::${activityId}`;
+  const res = await getRelationshipsByGsipk(`rel::activity::${activity}`, "facility", { paginated: false });
+  const { keys, skipped } = facilityKeysFromLinks(res?.items);
+
+  if (skipped.length > 0) {
+    logger.warn(`Activity ${activity} has facility links that are not facilities; left off the booking`, { skipped });
+  }
+  if (requested === undefined || requested === null) {
+    if (keys.length === 0) {
+      logger.warn(`Activity ${activity} has no facility link; booking stored with no facilityKeys`);
+    }
+    if (keys.length <= 1) {
+      return keys;
+    }
+    throw refused("invalid", "facilityKeys is required: this activity covers more than one facility.");
+  }
+  if (!Array.isArray(requested) || requested.length === 0 || requested.some((key) => !keys.includes(key))) {
+    throw refused("invalid", "facilityKeys must list one or more of this activity's facilities.");
+  }
+  return [...new Set(requested)];
+}
+
 async function initBookingRequestItems(product, productDates, assetRef, props) {
   try {
     // === Destructure ===
@@ -1071,6 +1109,8 @@ async function initBookingRequestItems(product, productDates, assetRef, props) {
       userId,
       cognitoUsername,
     } = props;
+
+    const facilityKeys = await resolveBookingFacilityKeys(props);
 
     // === Generate Secure IDs ===
     const globalId = crypto.randomUUID();
@@ -1116,6 +1156,7 @@ async function initBookingRequestItems(product, productDates, assetRef, props) {
       sessionInitTime: queryTime,
       sessionExpiry: sessionExpiry,
       collectionId: collectionId,
+      facilityKeys: facilityKeys,
       activityType: activityType,
       activitySubType: activity?.activitySubType || product?.activitySubType,
       activityId: activityId,
@@ -1393,6 +1434,7 @@ async function validateBookingCreateProps(props) {
       throw refused('invalid', `Missing required property: ${prop}`);
     }
   }
+  validateBookingDates(props.startDate, props.endDate);
 }
 
 function formatBookingResponsePublic(bookingResponse) {
@@ -1460,7 +1502,7 @@ function formatBookingResponsePublic(bookingResponse) {
   }
 }
 
-async function completeBooking(bookingId, sessionId, props, { sub, username, paymentStarted = false } = {}) {
+async function completeBooking(bookingId, sessionId, props, { sub, username, paymentStarted = false, clientTransactionId } = {}) {
   try {
 
     // === get queryTime ===
@@ -1502,6 +1544,12 @@ async function completeBooking(bookingId, sessionId, props, { sub, username, pay
       // Remove pending state from GSI1
       isPending: { action: 'remove' },
     };
+
+    // Link a paid booking to its payment so the booking page and refunds can find it.
+    // Read from the options, never props: options are set by the server, props come from the request body.
+    if (typeof clientTransactionId === 'string') {
+      updatedBookingItem.clientTransactionId = clientTransactionId;
+    }
 
     // When the FE-driven complete handler invokes us with the authenticated
     // sub, rewrite the named-occupant identity fields from Cognito and accept
