@@ -168,7 +168,7 @@ describe('settings in the synthesized dev templates', () => {
     });
 
     const paymentAlarms = (resourceList) => resourceList.filter((r) => r.Type === 'AWS::CloudWatch::Alarm'
-      && r.Properties.MetricName.startsWith('payment_'));
+      && r.Properties.AlarmName.startsWith('ReserveRecApi-dev-payment_'));
 
     // Public transactions are disabled in deployed environments, so the alarms must not depend on them.
     it('alarms on each payment failure event from the admin transactions stack only', () => {
@@ -180,7 +180,32 @@ describe('settings in the synthesized dev templates', () => {
         ['ReserveRecApi-dev-payment_unconfirmed', 1],
         ['ReserveRecApi-dev-payment_void_failed', 1],
       ]);
-      expect(paymentAlarms(resources())).toHaveLength(4);
+      expect(paymentAlarms(resources())).toHaveLength(6);
+    });
+
+    it('emails the ops alert topic from the payment failure and gateway health alarms', () => {
+      const adminParent = template(/^ReserveRecApi-Dev-AdminApiStack\.template\.json$/);
+      const adminNested = template(/AdminTransactionsNestedStack.*\.nested\.template\.json$/);
+      const publicParent = template(/^ReserveRecApi-Dev-PublicApiStack\.template\.json$/);
+      const actions = (tmpl, parent) => paymentAlarms(Object.values(tmpl.Resources)).map((a) => [a.Properties.AlarmName.replace('ReserveRecApi-dev-', ''),
+        (a.Properties.AlarmActions || []).map((action) => ssmSource(action, tmpl, parent))]);
+      const topic = ['/reserveRecApi/dev/coreStack/opsAlertTopicArn'];
+      expect([...actions(adminNested, adminParent), ...actions(publicParent)].sort()).toEqual([
+        ['payment_booking_completion_failed', topic],
+        ['payment_gateway_check_missing', topic],
+        ['payment_gateway_unhealthy', topic],
+        ['payment_record_failed', topic],
+        ['payment_unconfirmed', topic],
+        ['payment_void_failed', topic],
+      ]);
+      const core = template(/^ReserveRecApi-Dev-CoreStack\.template\.json$/);
+      expect(Object.values(core.Resources).filter((r) => r.Type === 'AWS::SNS::Topic')).toHaveLength(1);
+    });
+
+    it('schedules the gateway health check daily at 13:00 UTC', () => {
+      const publicParent = template(/^ReserveRecApi-Dev-PublicApiStack\.template\.json$/);
+      const rules = Object.values(publicParent.Resources).filter((r) => r.Type === 'AWS::Events::Rule');
+      expect(rules.map((r) => r.Properties.ScheduleExpression)).toEqual(['cron(0 13 * * ? *)']);
     });
 
     it('counts the public payment events into the same metrics', () => {
