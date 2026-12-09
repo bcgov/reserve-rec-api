@@ -122,7 +122,7 @@ Every `event=payment_*` line becomes a metric in `ReserveRecApi/<env>`, summed o
 | `payment_void_failed` | the void of such a charge was refused or got no answer; the card stays charged |
 | `payment_record_failed` | a payment outcome could not be written to the attempt and lock |
 
-The alarms are created with the admin transactions functions, which every environment deploys, so they exist even where public transactions are disabled. They have no actions and show on the overview dashboard. Thresholds can be changed through the admin API stack's `eventAlarms` config.
+The alarms are created with the admin transactions functions, which every environment deploys, so they exist even where public transactions are disabled. They email the core stack's `opsAlertEmails` through the ops alert topic and show on the overview dashboard. Thresholds can be changed through the admin API stack's `eventAlarms` config.
 
 #### Properties
 
