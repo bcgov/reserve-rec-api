@@ -1,8 +1,6 @@
 #!/usr/bin/env node
 
 const readline = require('readline');
-const path = require('path');
-const { pathToFileURL } = require('url');
 const {
   AdminUpdateUserAttributesCommand,
   CognitoIdentityProviderClient,
@@ -12,14 +10,13 @@ const {
 
 const fetch = globalThis.fetch || require('node-fetch');
 
-// I open all three repos in one window for convenience in VS code, so paths are relative for this script
-const isoEntryPath = path.resolve(
-  __dirname,
-  '../../../../reserve-rec-public/node_modules/iso-3166/index.js'
-);
-
 const REGION = process.env.AWS_REGION || 'ca-central-1';
 const DRY_RUN = process.argv.includes('--dry-run');
+// Nominatim's usage policy requires a User-Agent that identifies the application.
+// Set NOMINATIM_CONTACT to an email or URL for the operator running this script.
+const NOMINATIM_USER_AGENT = `reserve-rec-cognito-cleanup/1.0${
+  process.env.NOMINATIM_CONTACT ? ` (${process.env.NOMINATIM_CONTACT})` : ''
+}`;
 const NOMINATIM_DELAY_MS = 1100;
 const AUTO_COUNTRIES = new Set(['CA', 'US']);
 
@@ -33,6 +30,18 @@ const COUNTRY_OVERRIDES = {
 const PROVINCE_OVERRIDES = {
   'b c': 'British Columbia',
   bc: 'British Columbia',
+  'virgin islands': 'US-VI',
+  'washington dc': 'US-DC',
+  'washington d c': 'US-DC',
+  'washington, dc': 'US-DC',
+  'd c': 'US-DC',
+  'newfoundland': 'Newfoundland and Labrador',
+  nfld: 'Newfoundland and Labrador',
+  pei: 'Prince Edward Island',
+  'p e i': 'Prince Edward Island',
+  'québec': 'Quebec',
+  'yukon territory': 'Yukon',
+  nwt: 'Northwest Territories',
 };
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -226,28 +235,12 @@ function resolveProvinceIso2(rawValue, countryAlpha2, lookups) {
 }
 
 /**
- * Build address query
+ * Build the geocoding query. Only the postal code and country are sent to the
+ * external geocoder; street address and city are never shared.
  */
 function buildUserAddressQuery(user, countryCode) {
-  const streetAddress = getAttribute(user, 'custom:streetAddress');
-  const city = getAttribute(user, 'custom:city');
   const postalCode = getAttribute(user, 'custom:postalCode');
-
-  let fallbackStreet = '';
-  if (!streetAddress) {
-    const rawAddress = getAttribute(user, 'address');
-    if (rawAddress) {
-      try {
-        const parsed = JSON.parse(rawAddress);
-        fallbackStreet = parsed.street_address || parsed.formatted || '';
-      } catch {
-        fallbackStreet = rawAddress;
-      }
-    }
-  }
-
-  const primaryStreet = streetAddress || fallbackStreet;
-  return [primaryStreet, city, postalCode, countryCode].filter(Boolean).join(', ');
+  return postalCode && countryCode ? `${postalCode}, ${countryCode}` : '';
 }
 
 /**
@@ -266,9 +259,9 @@ async function queryNominatim(candidate, countryCode) {
   const response = await fetch(url.toString(), {
     method: 'GET',
     headers: {
-      'User-Agent': 'your-project-cognito-cleanup/1.0 (you@yourcompany.com)',
+      'User-Agent': NOMINATIM_USER_AGENT,
       Accept: 'application/json',
-      'Accept-Language': 'en,de',
+      'Accept-Language': 'en',
     },
   });
 
@@ -283,53 +276,26 @@ async function queryNominatim(candidate, countryCode) {
 /**
  * Use nominatim to suggest region from address query
  */
-async function suggestRegionFromAddress(query, countryCode, postalCode, lookups) {
-  const candidates = [query];
-  if (postalCode && countryCode) {
-    const postalQuery = `${postalCode}, ${countryCode}`;
-    if (!candidates.includes(postalQuery)) {
-      candidates.push(postalQuery);
-    }
+async function suggestRegionFromAddress(query, countryCode, lookups) {
+  const res = await queryNominatim(query, countryCode);
+  if (!res.ok) {
+    console.warn(`  [Geocoder HTTP ${res.status}] for query "${query}"`);
+    return { suggestion: '', rawRegion: '', isIso: false };
   }
 
-  for (let i = 0; i < candidates.length; i += 1) {
-    const candidate = candidates[i];
-    if (!candidate) continue;
+  const addr = res.address;
+  if (!addr) return { suggestion: '', rawRegion: '', isIso: false };
 
-    if (i > 0) {
-      await sleep(NOMINATIM_DELAY_MS);
-    }
-
-    const res = await queryNominatim(candidate, countryCode);
-    if (!res.ok) {
-      console.warn(`  [Geocoder HTTP ${res.status}] for query "${candidate}"`);
-      continue;
-    }
-
-    const addr = res.address;
-    if (!addr) continue;
-
-    const directIso = (addr['ISO3166-2-lvl4'] || addr['ISO3166-2-lvl3'] || '').toUpperCase();
-    if (directIso && lookups?.validSubdivisionCodes?.has(directIso)) {
-      return {
-        suggestion: directIso,
-        rawRegion: addr.state || addr.region || addr.province || directIso,
-        matchedQuery: candidate,
-      };
-    }
-
-    const rawRegion = addr.state || addr.region || addr.province || addr.county || '';
-    if (rawRegion) {
-      const mapped = lookups ? resolveProvinceIso2(rawRegion, countryCode, lookups) : '';
-      return {
-        suggestion: mapped || rawRegion,
-        rawRegion,
-        matchedQuery: candidate,
-      };
-    }
+  const directIso = (addr['ISO3166-2-lvl4'] || addr['ISO3166-2-lvl3'] || '').toUpperCase();
+  if (directIso && lookups.validSubdivisionCodes.has(directIso)) {
+    return { suggestion: directIso, rawRegion: addr.state || addr.region || addr.province || directIso, isIso: true };
   }
 
-  return { suggestion: '', rawRegion: '', matchedQuery: query };
+  const rawRegion = addr.state || addr.region || addr.province || addr.county || '';
+  if (!rawRegion) return { suggestion: '', rawRegion: '', isIso: false };
+
+  const mapped = resolveProvinceIso2(rawRegion, countryCode, lookups);
+  return { suggestion: mapped || rawRegion, rawRegion, isIso: Boolean(mapped) };
 }
 
 /**
@@ -364,9 +330,21 @@ async function promptForCountry(prompt, currentCountry, lookups, iso31661Alpha3T
 }
 
 /**
+ * Ask whether a value with no ISO match should be saved as typed
+ */
+async function confirmLiteral(prompt, value) {
+  const confirm = (
+    await prompt.ask(`  No ISO match for "${value}". Save "${value}" literally? [y/N]: `)
+  )
+    .trim()
+    .toLowerCase();
+  return confirm === 'y' || confirm === 'yes';
+}
+
+/**
  * Offer province suggestion to user and get input
  */
-async function promptForProvince(prompt, currentProvince, suggestedValue, effectiveCountry, lookups) {
+async function promptForProvince(prompt, currentProvince, suggestedValue, suggestionIsIso, effectiveCountry, lookups) {
   while (true) {
     const promptMessage = suggestedValue
       ? `custom:province is "${currentProvince}". Suggested: "${suggestedValue}". Press Enter to accept, enter code/name, or "-" to skip: `
@@ -380,7 +358,10 @@ async function promptForProvince(prompt, currentProvince, suggestedValue, effect
 
     if (!input) {
       if (!suggestedValue) return '';
-      return resolveProvinceIso2(suggestedValue, effectiveCountry, lookups) || suggestedValue;
+      if (suggestionIsIso || (await confirmLiteral(prompt, suggestedValue))) {
+        return suggestedValue;
+      }
+      continue;
     }
 
     const resolved = resolveProvinceIso2(input, effectiveCountry, lookups);
@@ -389,24 +370,14 @@ async function promptForProvince(prompt, currentProvince, suggestedValue, effect
       return resolved;
     }
 
-    const confirm = (
-      await prompt.ask(`  No ISO match for "${input}". Save "${input}" literally? [y/N]: `)
-    )
-      .trim()
-      .toLowerCase();
-
-    if (confirm === 'y' || confirm === 'yes') {
+    if (await confirmLiteral(prompt, input)) {
       return input;
     }
   }
 }
 
 async function main() {
-  const {
-    iso31661,
-    iso31662,
-    iso31661Alpha3ToAlpha2,
-  } = await import(pathToFileURL(isoEntryPath).href);
+  const { iso31661, iso31662, iso31661Alpha3ToAlpha2 } = await import('iso-3166');
 
   const client = new CognitoIdentityProviderClient({ region: REGION });
   const prompt = createPrompt();
@@ -423,6 +394,7 @@ async function main() {
 
     let updated = 0;
     let unchanged = 0;
+    let failed = 0;
 
     // Loop through users to check and update country/province
     for (const user of users) {
@@ -465,44 +437,49 @@ async function main() {
       // Resolve province code next
       let finalProvince = resolveProvinceIso2(currentProvince, effectiveCountry, lookups);
 
-      // Prompt for province if needed
-      if (!shouldAutoApplyProvince && currentProvince && (!finalProvince || isDefaultOther)) {
+      // Prompt whenever the stored province did not resolve, including "Other"
+      if (currentProvince && (!finalProvince || isDefaultOther)) {
         printHeaderOnce();
-        const postalCode = getAttribute(user, 'custom:postalCode');
-        const addressQuery = buildUserAddressQuery(user, effectiveCountry);
         let suggestedValue = '';
+        let suggestionIsIso = false;
 
-        // Try to suggest province from the user's address
+        // The geocoder is only used outside CA/US, and only gets postal code + country
+        const addressQuery = shouldAutoApplyProvince ? '' : buildUserAddressQuery(user, effectiveCountry);
         if (addressQuery) {
           console.log(`  Address lookup query: "${addressQuery}"`);
-          const { suggestion, rawRegion, matchedQuery } = await suggestRegionFromAddress(
+          const { suggestion, rawRegion, isIso } = await suggestRegionFromAddress(
             addressQuery,
             effectiveCountry,
-            postalCode,
             lookups
           );
 
-          // Offer the suggestion to the user
           if (suggestion) {
             suggestedValue = suggestion;
+            suggestionIsIso = isIso;
             console.log(
-              `  Suggested "${suggestion}"${rawRegion && rawRegion !== suggestion ? ` (from "${rawRegion}")` : ''} via "${matchedQuery}"`
+              `  Suggested "${suggestion}"${rawRegion && rawRegion !== suggestion ? ` (from "${rawRegion}")` : ''}`
             );
           } else {
             console.log(`  No region suggestion found for "${addressQuery}"`);
           }
 
           await sleep(NOMINATIM_DELAY_MS);
+        } else if (shouldAutoApplyProvince) {
+          console.log(`  Province "${currentProvince}" does not match an ISO subdivision for ${effectiveCountry}.`);
         }
 
-        // Prompt for province with suggestion
         finalProvince = await promptForProvince(
           prompt,
           currentProvince,
           suggestedValue,
+          suggestionIsIso,
           effectiveCountry,
           lookups
         );
+
+        if (!finalProvince) {
+          console.log(`  Left province "${currentProvince}" unchanged.`);
+        }
       }
 
       const attributes = [];
@@ -535,21 +512,28 @@ async function main() {
       }
 
       // Apply changes
-      await client.send(
-        new AdminUpdateUserAttributesCommand({
-          UserPoolId: pool.Id,
-          Username: user.Username,
-          UserAttributes: attributes,
-        })
-      );
+      try {
+        await client.send(
+          new AdminUpdateUserAttributesCommand({
+            UserPoolId: pool.Id,
+            Username: user.Username,
+            UserAttributes: attributes,
+          })
+        );
+      } catch (error) {
+        failed += 1;
+        console.error(`[FAILED] ${user.Username}: ${changeSummary} (${error.message})`);
+        continue;
+      }
 
       updated += 1;
       console.log(`[UPDATED] ${user.Username}: ${changeSummary}`);
     }
 
     console.log(
-      `\nDone. ${DRY_RUN ? 'Would update' : 'Updated'}: ${updated}, Unchanged: ${unchanged}`
+      `\nDone. ${DRY_RUN ? 'Would update' : 'Updated'}: ${updated}, Unchanged: ${unchanged}, Failed: ${failed}`
     );
+    if (failed > 0) process.exitCode = 1;
   } finally {
     prompt.close();
   }
