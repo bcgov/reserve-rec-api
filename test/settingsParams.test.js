@@ -5,6 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { SETTINGS, settingParam } = require('../lib/helpers/settings-params');
+const { renderTokens } = require('./helpers/cfnTokens');
 
 const ROOT = path.join(__dirname, '..');
 const SSM_STRING = 'AWS::SSM::Parameter::Value<String>';
@@ -216,6 +217,40 @@ describe('settings in the synthesized dev templates', () => {
         expect.objectContaining({ MetricName: 'payment_unconfirmed', MetricNamespace: 'ReserveRecApi/dev' }),
         expect.objectContaining({ MetricName: 'payment_duplicate_refused', MetricNamespace: 'ReserveRecApi/dev' }),
       ]));
+    });
+  });
+
+  describe('ops alert email', () => {
+    let core;
+    let fnId;
+    beforeAll(() => {
+      core = template(/^ReserveRecApi-Dev-CoreStack\.template\.json$/);
+      fnId = Object.keys(core.Resources).find((id) => core.Resources[id].Type === 'AWS::Lambda::Function'
+        && core.Resources[id].Properties.FunctionName === 'ReserveRecApi-dev-OpsAlertEmail');
+    });
+
+    it('subscribes only the email function to the ops alert topic', () => {
+      const topicId = Object.keys(core.Resources).find((id) => core.Resources[id].Type === 'AWS::SNS::Topic');
+      const subscriptions = Object.values(core.Resources).filter((r) => r.Type === 'AWS::SNS::Subscription');
+      expect(subscriptions.map((r) => r.Properties)).toEqual([
+        { Protocol: 'lambda', TopicArn: { Ref: topicId }, Endpoint: { 'Fn::GetAtt': [fnId, 'Arn'] } },
+      ]);
+    });
+
+    it('sends from the email dispatch sender to opsAlertEmails, empty unless configured', () => {
+      expect(core.Resources[fnId].Properties.Environment.Variables).toMatchObject({
+        SES_FROM_EMAIL: 'noreply@bcparks.ca', OPS_ALERT_EMAILS: '', DEPLOYMENT_NAME: 'dev',
+      });
+    });
+
+    it('may send only as the sender domain identity', () => {
+      const roleId = core.Resources[fnId].Properties.Role['Fn::GetAtt'][0];
+      const statements = Object.values(core.Resources)
+        .filter((r) => r.Type === 'AWS::IAM::Policy' && r.Properties.Roles.some((role) => role.Ref === roleId))
+        .flatMap((r) => r.Properties.PolicyDocument.Statement);
+      expect(statements.map((s) => [s.Action, renderTokens(s.Resource)])).toEqual([
+        ['ses:SendEmail', expect.stringMatching(/:ses:ca-central-1:\d{12}:identity\/bcparks\.ca$/)],
+      ]);
     });
   });
 
