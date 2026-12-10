@@ -48,11 +48,11 @@ function paymentsUrl() {
 }
 
 // A failure here means nothing reached Worldline; `providerNotCalled` lets callers tell it apart.
-async function requestOptions(passcodeSecretPath, timeout) {
+async function requestOptions(passcodeSecretPath, timeout, merchantIdSecretPath = process.env.MERCHANT_ID_SECRET) {
   let merchantId, passcode;
   try {
     if (!paymentsUrl()) throw new Error("WORLDLINE_PAYMENT_API_URL is not set");
-    merchantId = await getSecret(process.env.MERCHANT_ID_SECRET);
+    merchantId = await getSecret(merchantIdSecretPath);
     passcode = await getSecret(passcodeSecretPath);
   } catch (error) {
     throw Object.assign(error, { providerNotCalled: true });
@@ -85,9 +85,9 @@ async function voidPayment(trnId, amount, orderNumber) {
   return res.data;
 }
 
-/** GET /v1/payments/{trnId}. */
-async function getPayment(trnId) {
-  const options = await requestOptions(process.env.PAYMENTS_API_SECRET, LOOKUP_TIMEOUT_MS);
+/** GET /v1/payments/{trnId}, signed with this function's credentials unless secret paths are given. */
+async function getPayment(trnId, { merchantIdSecret, passcodeSecret = process.env.PAYMENTS_API_SECRET } = {}) {
+  const options = await requestOptions(passcodeSecret, LOOKUP_TIMEOUT_MS, merchantIdSecret);
   const res = await axios.get(`${paymentsUrl()}/${trnId}`, options);
   return res.data;
 }
