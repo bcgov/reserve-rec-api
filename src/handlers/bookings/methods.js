@@ -20,6 +20,9 @@ const {
   getActivityByActivityId,
   getActivitiesByCollectionId,
 } = require("../activities/methods");
+const {
+  getFacilityByFacilityId,
+} = require("../facilities/methods");
 const { getAndAttachNestedProperties, quickApiPutHandler, quickApiUpdateHandler } = require("../../common/data-utils");
 const { getRelationshipsByGsipk } = require("../../common/relationship-utils");
 const { facilityKeysFromLinks } = require("../../common/facility-keys");
@@ -28,6 +31,7 @@ const {
   DEFAULT_TRANSACTION_FEE_PERCENT,
   DEFAULT_TAX_PERCENT,
   BOOKING_STATUSES,
+  CURRENT_WAIVER_VERSION,
 } = require("../../common/data-constants");
 const { PUBLIC_PRODUCTDATE_PROJECTIONS } = require("../productDates/configs");
 const { fetchProductDates } = require("../productDates/methods");
@@ -169,6 +173,119 @@ async function requireReviewClear(userId) {
   if (REVIEW_REFUSED_STATES.has(user?.review?.state)) {
     throw genericRefusal('hold_gate');
   }
+}
+
+/**
+ * Check if any of the booking's facilities require a waiver.
+ * Checks all facilities in the booking's facilityKeys array.
+ * Returns true if ANY facility has winterLiabilityWaiver === true.
+ * @param {Array<string>} facilityKeys - Array of facility keys in format 'collectionId::facilityType::facilityId'
+ * @returns {Promise<boolean>} True if any facility has winterLiabilityWaiver === true
+ */
+async function anyFacilityRequiresWaiver(facilityKeys) {
+  try {
+    logger.debug('anyFacilityRequiresWaiver called with facilityKeys:', { facilityKeys });
+    
+    if (!Array.isArray(facilityKeys) || facilityKeys.length === 0) {
+      logger.debug('No facility keys provided');
+      return false;
+    }
+
+    // Check each facility key
+    for (const facilityKey of facilityKeys) {
+      const [collectionId, facilityType, facilityId] = facilityKey.split('::');
+      
+      if (!collectionId || !facilityType || !facilityId) {
+        logger.warn('Invalid facility key format', { facilityKey });
+        continue;
+      }
+
+      logger.debug('Fetching facility', { collectionId, facilityType, facilityId });
+      
+      const facility = await getFacilityByFacilityId(collectionId, facilityType, facilityId);
+
+      logger.debug('Facility data:', { 
+        facilityKey,
+        winterLiabilityWaiver: facility?.winterLiabilityWaiver,
+        facilityFound: Boolean(facility)
+      });
+
+      // If ANY facility requires a waiver, return true immediately
+      if (facility?.winterLiabilityWaiver === true) {
+        logger.debug('Facility requires waiver, returning true', { facilityKey });
+        return true;
+      }
+    }
+
+    logger.debug('No facilities require waiver, returning false');
+    return false;
+  } catch (error) {
+    logger.warn('Failed to check facility waiver requirements', {
+      facilityKeys,
+      error: error?.message
+    });
+    return false;
+  }
+}
+
+/**
+ * Validate waiver acceptance if the facility requires it.
+ * Returns the validated waiver object with server-generated timestamp, or null if no waiver required.
+ * 
+ * @param {boolean} facilityRequiresWaiver - Whether any facility in the booking requires a waiver
+ * @param {object} props - Request body containing waiver data
+ * @param {number} queryTime - Server timestamp in milliseconds
+ * @returns {object|null} Validated waiver object { waiverAccepted, waiverVersion, acceptedAt } or null
+ * @throws {Exception} 400 if waiver required but invalid/missing
+ */
+function validateWaiverIfRequired(facilityRequiresWaiver, props, queryTime) {
+  logger.debug('validateWaiverIfRequired called', { 
+    facilityRequiresWaiver,
+    hasWaiverInProps: Boolean(props?.waiver)
+  });
+
+  if (!facilityRequiresWaiver) {
+    logger.debug('Facility does not require waiver, returning null');
+    return null;
+  }
+
+  const waiver = props?.waiver;
+
+  if (!waiver) {
+    logger.debug('Waiver required but not provided in props');
+    throw refused(
+      'waiver_required',
+      'Waiver acceptance is required for this facility'
+    );
+  }
+
+  if (waiver.waiverAccepted !== true) {
+    logger.debug('Waiver provided but not accepted');
+    throw refused(
+      'waiver_not_accepted',
+      'Waiver acceptance must be true to complete this booking'
+    );
+  }
+
+  if (waiver.waiverVersion !== CURRENT_WAIVER_VERSION) {
+    logger.debug('Waiver version mismatch', { 
+      expected: CURRENT_WAIVER_VERSION, 
+      received: waiver.waiverVersion 
+    });
+    throw refused(
+      'waiver_version_mismatch',
+      `Invalid waiver version. Expected: ${CURRENT_WAIVER_VERSION}, received: ${waiver.waiverVersion}`
+    );
+  }
+
+  const validatedWaiver = {
+    waiverAccepted: true,
+    waiverVersion: CURRENT_WAIVER_VERSION,
+    acceptedAt: new Date(queryTime).toISOString()
+  };
+  
+  logger.debug('Waiver validated successfully', { validatedWaiver });
+  return validatedWaiver;
 }
 
 /**
@@ -1506,7 +1623,7 @@ async function completeBooking(bookingId, sessionId, props, { sub, username, pay
   try {
 
     // === get queryTime ===
-    const queryTime = new Date().getTime();
+    const queryTime = new Date().getTime();   
     if (props && typeof props === 'object') {
       props['queryTime'] = queryTime;
     }
@@ -1532,6 +1649,11 @@ async function completeBooking(bookingId, sessionId, props, { sub, username, pay
     // === Validate the Booking can be completed ===
 
     validateBookingCompletion(booking, sessionId, props);
+
+    // === Validate waiver if required ===
+
+    const facilityRequiresWaiver = await anyFacilityRequiresWaiver(booking.facilityKeys);
+    const waiverData = validateWaiverIfRequired(facilityRequiresWaiver, props, queryTime);
 
     // For now, BookingDates do not have to be updated when finalizing the booking, but this may need to change in the future
 
@@ -1618,19 +1740,26 @@ async function completeBooking(bookingId, sessionId, props, { sub, username, pay
       updatedBookingItem.equipmentInformation = sanitizeString(props?.equipmentInformation, 1000);
     }
 
+    // Add waiver data if the facility requires it
+    if (waiverData) {
+      updatedBookingItem.waiver = waiverData;
+    }
+
     // Format the update request for the Booking item
 
+    const bookingUpdatePayload = [
+      {
+        key: {
+          pk: booking.pk,
+          sk: booking.sk,
+        },
+        data: updatedBookingItem,
+      }
+    ];
+    
     let bookingUpdateRequest = await quickApiUpdateHandler(
       TRANSACTIONAL_DATA_TABLE_NAME,
-      [
-        {
-          key: {
-            pk: booking.pk,
-            sk: booking.sk,
-          },
-          data: updatedBookingItem,
-        }
-      ],
+      bookingUpdatePayload,
       BOOKING_UPDATE_CONFIG
     );
 
@@ -3191,6 +3320,7 @@ module.exports = {
   flagRemovedBooking,
   formatBookingResponsePublic,
   generateEmailParams,
+  anyFacilityRequiresWaiver,
   getBookingsByActivityDetails,
   getBookingByBookingId,
   getBookingsByUserId,
@@ -3210,4 +3340,5 @@ module.exports = {
   validateBookingRequest,
   validateDateRange,
   validateCollectionAccess,
+  validateWaiverIfRequired,
 };
