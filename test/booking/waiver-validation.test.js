@@ -48,11 +48,79 @@ jest.mock("@aws-sdk/util-dynamodb", () => ({
 }));
 
 const { getFacilityByFacilityId } = require("../../src/handlers/facilities/methods");
-const { validateWaiverIfRequired } = require("../../src/handlers/bookings/methods");
+const { validateWaiverIfRequired, anyFacilityRequiresWaiver } = require("../../src/handlers/bookings/methods");
 const { CURRENT_WAIVER_VERSION } = require("../../src/common/data-constants");
 
 describe("Waiver validation", () => {
   beforeEach(() => jest.clearAllMocks());
+
+  describe("anyFacilityRequiresWaiver", () => {
+    it("returns false when no facility keys provided", async () => {
+      const result = await anyFacilityRequiresWaiver([]);
+      expect(result).toBe(false);
+    });
+
+    it("returns false when no facilities require waiver", async () => {
+      getFacilityByFacilityId.mockResolvedValue({
+        winterLiabilityWaiver: false,
+      });
+
+      const result = await anyFacilityRequiresWaiver(["bcparks_1::structure::2"]);
+      expect(result).toBe(false);
+      expect(getFacilityByFacilityId).toHaveBeenCalledWith("bcparks_1", "structure", "2");
+    });
+
+    it("returns true when any facility requires waiver", async () => {
+      getFacilityByFacilityId.mockResolvedValue({
+        winterLiabilityWaiver: true,
+      });
+
+      const result = await anyFacilityRequiresWaiver(["bcparks_1::structure::2"]);
+      expect(result).toBe(true);
+    });
+
+    it("returns true if any of multiple facilities require waiver", async () => {
+      getFacilityByFacilityId.mockImplementation(async (collectionId, facilityType, facilityId) => {
+        if (facilityId === "2") {
+          return { winterLiabilityWaiver: false };
+        }
+        if (facilityId === "3") {
+          return { winterLiabilityWaiver: true }; // This one requires waiver
+        }
+        return { winterLiabilityWaiver: false };
+      });
+
+      const result = await anyFacilityRequiresWaiver([
+        "bcparks_1::structure::2",
+        "bcparks_1::structure::3",
+      ]);
+      expect(result).toBe(true);
+    });
+
+    it("throws when facility lookup fails", async () => {
+      getFacilityByFacilityId.mockRejectedValue(new Error("Database error"));
+
+      await expect(
+        anyFacilityRequiresWaiver(["bcparks_1::structure::2"])
+      ).rejects.toThrow("Database error");
+    });
+
+    it("skips invalid facility key formats and continues checking", async () => {
+      getFacilityByFacilityId.mockResolvedValue({
+        winterLiabilityWaiver: false,
+      });
+
+      const result = await anyFacilityRequiresWaiver([
+        "invalid-key",
+        "bcparks_1::structure::2",
+      ]);
+
+      expect(result).toBe(false);
+      // Should only be called for the valid key
+      expect(getFacilityByFacilityId).toHaveBeenCalledTimes(1);
+      expect(getFacilityByFacilityId).toHaveBeenCalledWith("bcparks_1", "structure", "2");
+    });
+  });
 
   describe("validateWaiverIfRequired", () => {
     it("returns null when facility does not require waiver", () => {

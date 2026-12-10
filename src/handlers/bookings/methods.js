@@ -224,7 +224,7 @@ async function anyFacilityRequiresWaiver(facilityKeys) {
       facilityKeys,
       error: error?.message
     });
-    return false;
+    throw error;
   }
 }
 
