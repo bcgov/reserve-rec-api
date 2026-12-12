@@ -167,3 +167,22 @@ describe('checkAuthContext with a scoped role', () => {
     expect(() => checkAuthContext(superadmin())).not.toThrow();
   });
 });
+
+describe('requireAdminEntry', () => {
+  const { requireAdminEntry } = require('../src/layers/base/base');
+
+  it('passes a role at or above minRole and refuses one below', () => {
+    expect(() => requireAdminEntry(staff(), 'parkStaff')).not.toThrow();
+    expect(() => requireAdminEntry(hqAdmin(), 'parkStaff')).not.toThrow();
+    refused(() => requireAdminEntry(staff(), 'parkOperator'), 403);
+  });
+
+  it('passes a record without role holding the mapped tier in any collection', () => {
+    expect(() => requireAdminEntry(legacy(), 'parkStaff')).not.toThrow();
+    expect(() => requireAdminEntry(legacy(), 'parkOperator')).not.toThrow();
+    const limitedOnly = event({ permissions: JSON.stringify({ bcparks_8: 'limited' }) });
+    refused(() => requireAdminEntry(limitedOnly, 'parkOperator'), 403);
+    refused(() => requireAdminEntry(event({ permissions: '{}' }), 'parkStaff'), 403);
+    refused(() => requireAdminEntry(legacy(), 'hqAdmin'), 403);
+  });
+});
