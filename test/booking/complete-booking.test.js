@@ -43,17 +43,22 @@ jest.mock("../../src/handlers/activities/methods", () => ({
   getActivityByActivityId: jest.fn(),
   getActivitiesByCollectionId: jest.fn(),
 }));
+jest.mock("../../src/handlers/facilities/methods", () => ({
+  getFacilityByFacilityId: jest.fn(),
+}));
 jest.mock("../../src/handlers/productDates/methods", () => ({ fetchProductDates: jest.fn() }));
 jest.mock("@aws-sdk/util-dynamodb", () => ({ unmarshall: jest.fn((x) => x) }));
 
 const { getOneByGlobalId, getOne, runQuery } = require("/opt/dynamodb");
 const { getUserInfoBySub } = require("../../src/handlers/users/methods");
+const { getFacilityByFacilityId } = require("../../src/handlers/facilities/methods");
 const {
   completeBooking,
   formatBookingResponsePublic,
   generateEmailParams,
   getExpiredBookings,
 } = require("../../src/handlers/bookings/methods");
+const { CURRENT_WAIVER_VERSION } = require("../../src/common/data-constants");
 
 const NOW = new Date("2026-06-10T12:00:00Z").getTime();
 
@@ -72,6 +77,7 @@ function storedBooking(overrides = {}) {
     displayName: "Lindsay's Loop - AM (2026-06-12)",
     productDisplayName: "Lindsay's Loop - AM",
     smsOptIn: true,
+    facilityKeys: ["bcparks_8::dayuse::1"],
     ...overrides,
   };
 }
@@ -228,6 +234,61 @@ describe("completeBooking", () => {
     const { updateRequests } = await completeBooking("bk-1", "sess-1", { ...body(), clientTransactionId: "someone-elses-txn" }, { sub: "sub-1", paymentStarted: true });
 
     expect(updateRequests[0].data.ExpressionAttributeValues).not.toHaveProperty(":clientTransactionId");
+  });
+
+  it("stores waiver data when facility requires it and waiver is provided", async () => {
+    // Setup: facility requires waiver
+    getFacilityByFacilityId.mockResolvedValue({ winterLiabilityWaiver: true });
+
+    const requestBody = {
+      smsOptIn: false,
+      namedOccupant: {
+        firstName: "Mallory",
+        contactInfo: { email: "mallory@example.com", postalCode: "V8V 1A1", city: "Victoria" },
+      },
+      vehicleInformation: [{ licensePlate: "PLATE0", licensePlateRegistrationRegion: "BC" }],
+      equipmentInformation: "tent",
+      waiver: {
+        waiverAccepted: true,
+        waiverVersion: "waiver.pdf",
+        acceptedAt: "2026-06-10T10:00:00.000Z",
+      },
+    };
+
+    const { updateRequests } = await completeBooking("bk-1", "sess-1", requestBody, { sub: "sub-1" });
+
+    // Verify waiver was saved in the update
+    const values = updateRequests[0].data.ExpressionAttributeValues;
+    expect(values[":waiver"]).toEqual({
+      waiverAccepted: true,
+      waiverVersion: "waiver.pdf",
+      acceptedAt: "2026-06-10T12:00:00.000Z",
+    });
+  });
+
+  it("rejects booking completion when facility requires waiver but it is not provided", async () => {
+    // Setup: facility requires waiver
+    getFacilityByFacilityId.mockResolvedValue({ winterLiabilityWaiver: true });
+
+    const requestBody = {
+      smsOptIn: false,
+      namedOccupant: {
+        firstName: "Mallory",
+        contactInfo: { email: "mallory@example.com", postalCode: "V8V 1A1", city: "Victoria" },
+      },
+      vehicleInformation: [{ licensePlate: "PLATE0", licensePlateRegistrationRegion: "BC" }],
+      equipmentInformation: "tent",
+      // No waiver object provided
+    };
+
+    // Should throw an error
+    try {
+      await completeBooking("bk-1", "sess-1", requestBody, { sub: "sub-1" });
+      fail("Expected completeBooking to throw an error");
+    } catch (error) {
+      expect(error.code).toBe(400);
+      expect(error.data?.refusal).toBe('waiver_required');
+    }
   });
 });
 
