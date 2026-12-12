@@ -34,7 +34,7 @@ jest.mock("/opt/base", () => ({
   calculatePartySize: jest.fn(() => 4),
   writeAuditLog: jest.fn().mockResolvedValue(undefined),
   // Authorized by default; a test overrides this to assert the 403 path.
-  checkAuthContext: jest.fn(() => ({ sub: "admin-123", permissions: { superadmin: "superadmin" } })),
+  checkFacilityScope: jest.fn(() => ({ sub: "admin-123", permissions: { superadmin: "superadmin" } })),
 }));
 
 jest.mock("/opt/dynamodb", () => ({
@@ -73,6 +73,7 @@ const BOOKING_ID = "booking-123";
 const ADMIN_ID = "admin-123";
 
 const baseBooking = {
+  schema: "booking",
   bookingId: BOOKING_ID,
   status: "confirmed",
   pk: "booking::1",
