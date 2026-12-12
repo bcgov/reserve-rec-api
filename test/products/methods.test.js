@@ -69,6 +69,13 @@ describe("fetchProducts", () => {
     expect(await fetchProducts("bcparks_7", "dayuse", "1", "2", {}, superadmin)).toEqual({ sk: "2", adminNotes: "secret" });
   });
 
+  it("hides a draft product opened by id from the public but not from staff", async () => {
+    db.getOne.mockResolvedValue({ sk: "2", isVisible: false });
+
+    expect(await fetchProducts("bcparks_7", "dayuse", "1", "2", {}, undefined)).toBeNull();
+    expect(await fetchProducts("bcparks_7", "dayuse", "1", "2", {}, { permissions: { bcparks_7: "staff" } })).toEqual({ sk: "2", isVisible: false });
+  });
+
   it("treats a soft-deleted product as not found", async () => {
     db.getOne.mockResolvedValue({ sk: "2", isDeleted: true });
 
