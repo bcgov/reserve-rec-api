@@ -5,14 +5,21 @@
  * formatted for CSV export.
  *
  * Query Parameters:
- *   - collectionId (required): Park identifier (e.g., "bcparks_123")
+ *   - facilityKeys: Comma-separated facility keys (collectionId::facilityType::facilityId).
+ *     Park Staff and Park Operator must send these, all in their scope (#683).
+ *   - collectionId: Park identifier (e.g., "bcparks_123"), required without facilityKeys
  *   - arrivalDate (required): Date in YYYY-MM-DD format
  *   - facilityId (optional): Filter by specific activity/facility ID
  */
 
-const { requestIdentity, logger, sendResponse, handleCORS, Exception, checkAuthContext } = require("/opt/base");
+const {
+  requestIdentity, logger, sendResponse, handleCORS, Exception, checkAuthContext, checkRequestedFacilityKeys, permittedFacilityKeys,
+} = require("/opt/base");
 const { runQuery, getOne, TRANSACTIONAL_DATA_TABLE_NAME, REFERENCE_DATA_TABLE_NAME } = require("/opt/dynamodb");
-const { getActivityFacilityLinks } = require("../../../common/relationship-utils");
+const { getActivityFacilityLinks, getRelationshipsByPk } = require("../../../common/relationship-utils");
+
+// Fields search doesn't return to scoped callers; dropped until bcgov/reserve-rec-admin#501 sets the list.
+const HIDDEN_FROM_SCOPED = ['phoneNumber', 'streetAddress', 'provinceTerritory', 'country', 'postalCode'];
 
 exports.handler = async (event, context) => {
   logger.info("Daily Passes Report GET:", requestIdentity(event));
@@ -24,13 +31,20 @@ exports.handler = async (event, context) => {
     // Extract and validate query params
     const params = event?.queryStringParameters || {};
     const { collectionId, facilityId, arrivalDate } = params;
+    const facilityKeys = params.facilityKeys ? params.facilityKeys.split(',').map((key) => key.trim()) : null;
 
-    if (!collectionId) {
-      throw new Exception("collectionId is required", { code: 400 });
+    // Without the superadmin permission value, the report is limited to the requested facilities.
+    let scoped = false;
+    if (facilityKeys) {
+      const authContext = checkRequestedFacilityKeys(event, 'parkStaff', facilityKeys);
+      scoped = permittedFacilityKeys(authContext) !== null;
+    } else {
+      if (!collectionId) {
+        throw new Exception("collectionId or facilityKeys is required", { code: 400 });
+      }
+      // Require at least 'staff' tier for this collection; superadmins always pass
+      checkAuthContext(event, 'staff', collectionId);
     }
-
-    // Require at least 'staff' tier for this collection; superadmins always pass
-    checkAuthContext(event, 'staff', collectionId);
 
     if (!arrivalDate) {
       throw new Exception("arrivalDate is required", { code: 400 });
@@ -41,11 +55,10 @@ exports.handler = async (event, context) => {
       throw new Exception("arrivalDate must be in YYYY-MM-DD format", { code: 400 });
     }
 
-    // Resolve park display name
-    const parkName = await resolveCollectionDisplayName(collectionId);
-
-    // Fetch day-use activities for this collection
-    const activities = await fetchDayUseActivities(collectionId, facilityId);
+    // Fetch day-use activities for the facilities, or for this collection
+    const activities = facilityKeys
+      ? await fetchFacilityDayUseActivities(facilityKeys)
+      : (await fetchDayUseActivities(collectionId, facilityId)).map((activity) => ({ ...activity, collectionId }));
 
     if (!activities.length) {
       return sendResponse(200, {
@@ -58,13 +71,18 @@ exports.handler = async (event, context) => {
 
     // Fetch bookings for each activity on the given date
     const allBookings = [];
+    const parkNames = new Map();
     for (const activity of activities) {
+      const activityCollectionId = activity.collectionId;
+      if (!parkNames.has(activityCollectionId)) {
+        parkNames.set(activityCollectionId, await resolveCollectionDisplayName(activityCollectionId));
+      }
       // Products are part of the booking pk — must iterate per product
-      const products = await fetchProductsForActivity(collectionId, activity.activityType, activity.activityId);
+      const products = await fetchProductsForActivity(activityCollectionId, activity.activityType, activity.activityId);
       const activityBookings = [];
       for (const product of products) {
         const productBookings = await fetchBookingsForActivity(
-          collectionId,
+          activityCollectionId,
           activity.activityType,
           activity.activityId,
           product.sk,
@@ -72,23 +90,28 @@ exports.handler = async (event, context) => {
         );
         activityBookings.push(...productBookings);
       }
-      const bookings = activityBookings;
+      const bookings = scoped
+        ? activityBookings.filter((booking) => booking.facilityKeys?.some((key) => facilityKeys.includes(key)))
+        : activityBookings;
 
       // Resolve facility display name from the activity's linked facilities
-      const facilityDisplayName = await resolveFacilityDisplayName(collectionId, activity);
+      const facilityDisplayName = await resolveFacilityDisplayName(activityCollectionId, activity);
 
-      // Add facility display name to each booking
+      // Add facility display name and park name to each booking
       bookings.forEach(booking => {
         booking._facilityDisplayName = facilityDisplayName;
+        booking._parkName = parkNames.get(activityCollectionId);
       });
 
       allBookings.push(...bookings);
     }
 
     // Format response with all CSV fields
-    const formattedBookings = allBookings.map(booking =>
-      formatBookingForReport(booking, parkName)
-    );
+    const formattedBookings = allBookings.map((booking) => {
+      const row = formatBookingForReport(booking, booking._parkName);
+      if (scoped) HIDDEN_FROM_SCOPED.forEach((field) => delete row[field]);
+      return row;
+    });
 
     return sendResponse(200, {
       items: formattedBookings,
@@ -108,6 +131,23 @@ exports.handler = async (event, context) => {
     );
   }
 };
+
+/**
+ * Day-use activities linked to any of the facilities, once each, read from the facility rel items.
+ */
+async function fetchFacilityDayUseActivities(facilityKeys) {
+  const activities = new Map();
+  for (const facilityKey of facilityKeys) {
+    const res = await getRelationshipsByPk(`rel::facility::${facilityKey}`, "activity", { paginated: false });
+    for (const { pk2, sk2 } of res?.items || []) {
+      const [activityType, activityId] = sk2?.split("::") || [];
+      if (activityType !== "dayuse") continue;
+      const collectionId = pk2.slice("activity::".length);
+      activities.set(`${pk2}::${sk2}`, { collectionId, activityType, activityId });
+    }
+  }
+  return [...activities.values()];
+}
 
 /**
  * Fetches all products for a given activity
