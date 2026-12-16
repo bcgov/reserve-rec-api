@@ -10,11 +10,21 @@ const {
   sendResponse,
   logger,
   handleCORS,
-  checkAuthContext,
-  effectiveCollectionRole,
+  requireAdminEntry,
   meetsTier,
   calculatePartySize,
+  Exception,
 } = require("/opt/base");
+
+// Fields a non-superadmin's free text may match: only what the pruned response shows them,
+// so a search can't find a booking by its phone number or address.
+const SHOWN_TEXT_FIELDS = [
+  'bookingId', 'displayName', 'namedOccupant.firstName', 'namedOccupant.lastName',
+  'namedOccupant.contactInfo.email', 'facilityDisplayName', 'geozoneDisplayName',
+  'entryPoint.text', 'exitPoint.text', 'vehicleInformation.licensePlate',
+];
+// Sorting by a hidden field would leak its order, so non-superadmins sort by these only.
+const SORT_FIELDS = ['startDate', 'endDate', 'bookedAt', 'status', 'namedOccupant.lastName.keyword'];
 // Lambda function entry point
 exports.handler = async function (event, context) {
   logger.debug("Search:", requestIdentity(event));
@@ -24,7 +34,8 @@ exports.handler = async function (event, context) {
   if (corsResponse) return corsResponse;
 
   try {
-    const authContext = checkAuthContext(event, "limited");
+    const authContext = requireAdminEntry(event, "parkStaff");
+    const isSuperAdmin = authContext?.permissions?.superadmin === "superadmin";
 
     const body = JSON.parse(event?.body) || {};
     const userQuery = body?.text;
@@ -40,6 +51,10 @@ exports.handler = async function (event, context) {
     // no userId filter, and return one booking for every customer in the index.
     if (userIds && userIds.length === 0) {
       return sendResponse(200, { total: { value: 0 }, hits: [] }, "Success", null, context);
+    }
+
+    if (!isSuperAdmin && body?.sortField && !SORT_FIELDS.includes(body.sortField)) {
+      throw new Exception(`Cannot sort by ${body.sortField}`, { code: 400 });
     }
 
     const searchOptions = {
@@ -75,7 +90,10 @@ exports.handler = async function (event, context) {
             codePrefix('bookingId'),
             codePrefix('bookingId.keyword'),
             // Every typed term must match, in any field, so "first last" doesn't match everyone named "first"
-            { query_string: { query: escapeOpenSearchQuery(userQuery), default_operator: 'AND', type: 'cross_fields' } },
+            { query_string: {
+              query: escapeOpenSearchQuery(userQuery), default_operator: 'AND', type: 'cross_fields',
+              ...(!isSuperAdmin && { fields: SHOWN_TEXT_FIELDS, lenient: true }),
+            } },
             { wildcard: { 'namedOccupant.firstName.keyword': { value: pattern, case_insensitive: true } } },
             { wildcard: { 'namedOccupant.lastName.keyword': { value: pattern, case_insensitive: true } } },
           ],
@@ -96,20 +114,18 @@ exports.handler = async function (event, context) {
       filters['userId.keyword'] = userIds.join(',');
     }
 
-    // Collapse keeps one hit per customer, and for non-superadmins the collection
-    // permission filter further down runs after that. Scope the query to the caller's
-    // collections up front, otherwise the kept hit can be from a collection they can't
-    // see, get stripped, and hide a booking they can see.
-    const isSuperAdmin = authContext?.permissions?.superadmin === "superadmin";
-    // Added as a raw terms clause rather than through filters: the terms helper
-    // lowercases values, and collectionId is a case-sensitive keyword field.
-    if (userIds && !isSuperAdmin) {
+    // Scope goes in the query, so paging and total only count bookings the caller may see.
+    // Park Staff and Park Operator: their facilities (none → nothing). A record without a
+    // role: its limited-or-higher collections. Added as raw terms clauses rather than through
+    // filters: the terms helper lowercases values, and these keyword fields are case-sensitive.
+    if (!isSuperAdmin) {
       const permissions = authContext?.permissions || {};
-      const permittedCollectionIds = Object.keys(permissions)
-        .filter((collectionId) => meetsTier(permissions[collectionId], 'limited'));
+      const scope = authContext.role
+        ? (authContext.facilities?.length ? { terms: { facilityKeys: authContext.facilities } } : { match_none: {} })
+        : { terms: { collectionId: Object.keys(permissions).filter((id) => meetsTier(permissions[id], 'limited')) } };
       query.query.bool = query.query.bool || {};
       query.query.bool.filter = query.query.bool.filter || [];
-      query.query.bool.filter.push({ terms: { collectionId: permittedCollectionIds } });
+      query.query.bool.filter.push(scope);
     }
 
     // Calculate epoch timestamps in milliseconds
@@ -171,16 +187,6 @@ exports.handler = async function (event, context) {
         return hit._source
       });
     } else if (response && !isSuperAdmin) {
-      // We want to remove hits where the user doesn't have the correct permissions
-      response.body.hits.hits = response.body.hits.hits.filter((hit) => {
-        const role = effectiveCollectionRole(
-          authContext,
-          hit._source.collectionId,
-        );
-        // For now, return for both limited and staff (TODO: this may change later)
-        return meetsTier(role, "limited");
-      });
-
       // We also want to remove unneeded data attributes from the item (phone, address)
       // and restructure the response accordingly
       response.body.hits.hits = response.body.hits.hits.map((hit) => {

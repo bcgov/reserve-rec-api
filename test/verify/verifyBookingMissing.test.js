@@ -24,7 +24,7 @@ describe('GET /verify/{bookingId}/{hash} for a booking that no longer exists', (
     const res = await handler({
       httpMethod: 'GET',
       pathParameters: { bookingId, hash },
-      requestContext: { authorizer: { principalId: 'sub-admin', permissions: JSON.stringify({ superadmin: 'superadmin' }) } },
+      requestContext: { authorizer: { principalId: 'sub-admin', role: 'superadmin', permissions: JSON.stringify({ superadmin: 'superadmin' }) } },
     }, {});
 
     expect(res.statusCode).toBe(400);

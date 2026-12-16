@@ -41,14 +41,14 @@ jest.mock("/opt/base", () => ({
     error: jest.fn(),
   },
   handleCORS: jest.fn(),
-  checkAuthContext: jest.fn(),
-  effectiveCollectionRole: jest.fn(),
+  requireAdminEntry: jest.fn(),
   meetsTier: jest.requireActual("../../../../../layers/base/base").meetsTier,
+  Exception: jest.requireActual("../../../../../layers/base/base").Exception,
   calculatePartySize: jest.fn(() => 4),
 }));
 
 const { handler } = require("../index");
-const { checkAuthContext, effectiveCollectionRole, handleCORS } = require("/opt/base");
+const { requireAdminEntry, handleCORS } = require("/opt/base");
 
 describe("Bookings Admin Search POST handler", () => {
   const fixedDate = 1784118177000;
@@ -100,7 +100,7 @@ describe("Bookings Admin Search POST handler", () => {
     });
 
     handleCORS.mockReturnValue(null);
-    checkAuthContext.mockReturnValue({ permissions: { superadmin: "superadmin" } });
+    requireAdminEntry.mockReturnValue({ permissions: { superadmin: "superadmin" } });
   });
 
   afterEach(() => {
@@ -241,7 +241,7 @@ describe("Bookings Admin Search POST handler", () => {
   });
 
   it("returns raw, unpruned data directly from OpenSearch for superadmins", async () => {
-    checkAuthContext.mockReturnValue({ permissions: { superadmin: "superadmin" } });
+    requireAdminEntry.mockReturnValue({ permissions: { superadmin: "superadmin" } });
     
     const event = {
       body: JSON.stringify({ text: "give me everything" })
@@ -256,10 +256,9 @@ describe("Bookings Admin Search POST handler", () => {
   });
 
   it("prunes sensitive response data for non-superadmin staff", async () => {
-    checkAuthContext.mockReturnValue({
+    requireAdminEntry.mockReturnValue({
       permissions: { superadmin: "not-superadmin" }
     });
-    effectiveCollectionRole.mockReturnValue("staff");
     
     const event = {
       body: JSON.stringify({ text: "test" })
@@ -277,10 +276,9 @@ describe("Bookings Admin Search POST handler", () => {
   });
 
   it("keeps the activity sub type on the pruned response so pass cards can label it", async () => {
-    checkAuthContext.mockReturnValue({
+    requireAdminEntry.mockReturnValue({
       permissions: { superadmin: "not-superadmin" }
     });
-    effectiveCollectionRole.mockReturnValue("staff");
 
     const event = {
       body: JSON.stringify({ text: "test" })
@@ -296,20 +294,73 @@ describe("Bookings Admin Search POST handler", () => {
     expect(hits[0]).toHaveProperty("activitySubType", "vehicleParking");
   });
 
-  it("filters out hits completely if the user has no recognized role for that collection", async () => {
-    checkAuthContext.mockReturnValue({
-      permissions: { superadmin: "not-superadmin" }
-    });
-    effectiveCollectionRole.mockReturnValue(null); // User has no role for "collection_123"
-    
-    const event = {
-      body: JSON.stringify({ text: "test" })
-    };
-    
-    const result = await handler(event, {});
-    
-    // The array should be empty because the filter() stripped it out
-    expect(result.data.hits).toHaveLength(0);
+  it("scopes every search by a role-less record to its collections in the query, not after paging", async () => {
+    requireAdminEntry.mockReturnValue({ permissions: { collection_a: "staff", collection_c: "default" } });
+
+    const result = await handler({ body: JSON.stringify({ text: "test" }) }, {});
+
+    expect(mockQuery.bool.filter).toContainEqual({ terms: { collectionId: ["collection_a"] } });
+    // Hits are already scoped by OpenSearch, so none are dropped afterwards and total stays true
+    expect(result.data.hits).toHaveLength(1);
+  });
+
+  it("lets Park Staff and up in at entry", async () => {
+    await handler({ body: JSON.stringify({}) }, {});
+
+    expect(requireAdminEntry).toHaveBeenCalledWith(expect.anything(), "parkStaff");
+  });
+
+  it("scopes Park Staff and Park Operator to their facility keys", async () => {
+    requireAdminEntry.mockReturnValue({ role: "parkStaff", permissions: {}, facilities: ["bcparks_7::dayuse::1"] });
+
+    await handler({ body: JSON.stringify({ text: "smith" }) }, {});
+
+    expect(mockQuery.bool.filter).toContainEqual({ terms: { facilityKeys: ["bcparks_7::dayuse::1"] } });
+    expect(mockQuery.bool.filter).not.toContainEqual(expect.objectContaining({ terms: expect.objectContaining({ collectionId: expect.anything() }) }));
+  });
+
+  it("matches nothing for Park Staff with no facilities", async () => {
+    requireAdminEntry.mockReturnValue({ role: "parkStaff", permissions: {}, facilities: [] });
+
+    await handler({ body: JSON.stringify({}) }, {});
+
+    expect(mockQuery.bool.filter).toContainEqual({ match_none: {} });
+  });
+
+  it("limits a non-superadmin's free text to the fields they are shown", async () => {
+    requireAdminEntry.mockReturnValue({ role: "parkStaff", permissions: {}, facilities: ["bcparks_7::dayuse::1"] });
+
+    await handler({ body: JSON.stringify({ text: "2505551234" }) }, {});
+
+    const queryString = mockQuery.bool.must[0].bool.should.find((clause) => clause.query_string).query_string;
+    expect(queryString.fields).toEqual(expect.arrayContaining(["namedOccupant.lastName", "vehicleInformation.licensePlate"]));
+    expect(queryString.fields.join()).not.toMatch(/phone|address/i);
+  });
+
+  it("lets a superadmin's free text match every field", async () => {
+    await handler({ body: JSON.stringify({ text: "test" }) }, {});
+
+    const queryString = mockQuery.bool.must[0].bool.should.find((clause) => clause.query_string).query_string;
+    expect(queryString).not.toHaveProperty("fields");
+  });
+
+  it("refuses a non-superadmin sort on a field outside the allowlist with 400, before searching", async () => {
+    requireAdminEntry.mockReturnValue({ role: "parkStaff", permissions: {}, facilities: ["bcparks_7::dayuse::1"] });
+
+    const result = await handler({ body: JSON.stringify({ sortField: "namedOccupant.phone" }) }, {});
+
+    expect(result.status).toBe(400);
+    expect(mockSearch).not.toHaveBeenCalled();
+  });
+
+  it("lets a non-superadmin sort on an allowed field, and a superadmin on any", async () => {
+    const { OSQuery } = require("/opt/opensearch");
+    requireAdminEntry.mockReturnValueOnce({ permissions: { collection_a: "limited" } });
+    await handler({ body: JSON.stringify({ sortField: "bookedAt" }) }, {});
+    await handler({ body: JSON.stringify({ sortField: "namedOccupant.phone" }) }, {});
+
+    expect(OSQuery).toHaveBeenNthCalledWith(1, "test-index", expect.objectContaining({ sortField: "bookedAt" }));
+    expect(OSQuery).toHaveBeenNthCalledWith(2, "test-index", expect.objectContaining({ sortField: "namedOccupant.phone" }));
   });
 
   it("filters on the userId keyword subfield and collapses to one hit per customer", async () => {
@@ -330,7 +381,7 @@ describe("Bookings Admin Search POST handler", () => {
   });
 
   it("scopes a userIds search to the caller's collections for non-superadmins", async () => {
-    checkAuthContext.mockReturnValue({
+    requireAdminEntry.mockReturnValue({
       permissions: { collection_a: "staff", collection_b: "limited", collection_c: "default" },
     });
     const event = {
@@ -349,7 +400,7 @@ describe("Bookings Admin Search POST handler", () => {
   });
 
   it("keeps collection ids exactly as they are", async () => {
-    checkAuthContext.mockReturnValue({ permissions: { BCParks_Mixed: "staff" } });
+    requireAdminEntry.mockReturnValue({ permissions: { BCParks_Mixed: "staff" } });
     const event = {
       body: JSON.stringify({ userIds: ["sub-one"], checkinStatus: "current" })
     };
@@ -374,7 +425,7 @@ describe("Bookings Admin Search POST handler", () => {
   });
 
   it("does not scope a userIds search by collection for superadmins", async () => {
-    checkAuthContext.mockReturnValue({ permissions: { superadmin: "superadmin" } });
+    requireAdminEntry.mockReturnValue({ permissions: { superadmin: "superadmin" } });
     const event = {
       body: JSON.stringify({ userIds: ["sub-one"], checkinStatus: "current" })
     };
