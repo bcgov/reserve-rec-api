@@ -44,3 +44,24 @@ describe('fetchFacilities list role filtering', () => {
     expect(res.items[0].adminNotes).toBe('gate code');
   });
 });
+
+describe('fetchFacilities single facility visibility', () => {
+  const { getOne } = require('/opt/dynamodb');
+
+  it('hides a draft facility opened by id from the public but not from staff', async () => {
+    getOne.mockResolvedValue({ pk: 'facility::bcparks_1', sk: 'structure::1', isVisible: false });
+
+    expect(await fetchFacilities('bcparks_1', 'structure', '1', {}, undefined)).toBeNull();
+    expect(await fetchFacilities('bcparks_1', 'structure', '1', {}, { permissions: { bcparks_1: 'staff' } }))
+      .toMatchObject({ sk: 'structure::1', isVisible: false });
+  });
+
+  it('still returns a visible or unflagged facility opened by id to the public', async () => {
+    getOne.mockResolvedValue({ pk: 'facility::bcparks_1', sk: 'structure::1', isVisible: true });
+    expect(await fetchFacilities('bcparks_1', 'structure', '1', {}, undefined)).toMatchObject({ sk: 'structure::1' });
+
+    // Older records have no isVisible flag at all; they stay public.
+    getOne.mockResolvedValue({ pk: 'facility::bcparks_1', sk: 'structure::2' });
+    expect(await fetchFacilities('bcparks_1', 'structure', '2', {}, undefined)).toMatchObject({ sk: 'structure::2' });
+  });
+});
