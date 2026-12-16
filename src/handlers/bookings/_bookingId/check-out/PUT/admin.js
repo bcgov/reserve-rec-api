@@ -3,7 +3,7 @@
 const {
   requestIdentity,
   calculatePartySize,
-  checkAuthContext,
+  checkFacilityScope,
   Exception,
   getRequestClaimsFromEvent,
   logger,
@@ -74,12 +74,23 @@ exports.handler = async (event, context) => {
       });
     }
 
-    const booking = await getBookingByBookingId(bookingId);
+    let booking = null;
+    try {
+      booking = await getBookingByBookingId(bookingId);
+    } catch (error) {
+      if (!error?.data?.refusal) throw error;
+    }
 
-    // Staff (or higher) scoped to THIS booking's collection may check it out. Previously the
-    // handler only confirmed some admin identity, so an admin for one park could check out
-    // bookings in any park (getBookingByBookingId is a global GSI lookup with no tenant filter).
-    checkAuthContext(event, "staff", booking?.collectionId);
+    // Park Staff (or higher) with this booking's facility may check it out; a record without
+    // a role needs the limited tier. A missing item, a non-booking and an out-of-scope booking
+    // all get the same 403, so a refusal can't reveal that a booking exists elsewhere.
+    try {
+      if (booking?.schema !== "booking") throw new Error("Booking not found");
+      checkFacilityScope(event, "parkStaff", booking.facilityKeys, booking.collectionId);
+    } catch (scopeError) {
+      await writeFailureAudit("Booking not found or out of scope", { detail: scopeError.message });
+      throw new Exception("Unauthorized: no access to this booking", { code: 403 });
+    }
 
     // Check if booking status was checked in
     if (!booking.checkedInTime) {

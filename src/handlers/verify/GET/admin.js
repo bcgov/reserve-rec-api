@@ -1,6 +1,6 @@
 // Verify booking QR code - GET /verify/:bookingId/:hash (Admin only)
 
-const { logger, sendResponse, getRequestClaimsFromEvent, Exception, writeAuditLog, checkAuthContext, handleCORS, calculatePartySize, VALIDATION_PATTERNS } = require("/opt/base");
+const { logger, sendResponse, getRequestClaimsFromEvent, Exception, writeAuditLog, requireAdminEntry, checkFacilityScope, handleCORS, calculatePartySize, VALIDATION_PATTERNS } = require("/opt/base");
 const { validateHash } = require("../../../../lib/handlers/emailDispatch/qrCodeHelper");
 const { getBookingByBookingId } = require("../../bookings/methods");
 const { batchWriteData, AUDIT_TABLE_NAME, marshall } = require("/opt/dynamodb");
@@ -8,10 +8,11 @@ const { batchWriteData, AUDIT_TABLE_NAME, marshall } = require("/opt/dynamodb");
 /**
  * Send invalid QR code response
  * @param {Object} context - Lambda context
+ * @param {number} code - 403 for facility-scoped callers, so an out-of-scope booking looks the same as a bad code
  * @returns {Object} Response object
  */
-function sendInvalidQRResponse(context) {
-  return sendResponse(400, { 
+function sendInvalidQRResponse(context, code = 400) {
+  return sendResponse(code, {
     valid: false,
     reason: "Invalid or expired QR code"
   }, "Invalid QR code", null, context);
@@ -38,7 +39,7 @@ exports.handler = async (event, context) => {
   try {
     // Validate admin authorization
     try {
-      claims = checkAuthContext(event, 'limited');
+      claims = requireAdminEntry(event, 'parkStaff');
     } catch (authError) {
       // Log unauthorized attempt to audit table
       const sourceIp = event.requestContext?.identity?.sourceIp || 'unknown';
@@ -78,6 +79,9 @@ exports.handler = async (event, context) => {
       throw authError;
     }
 
+    // Park Staff and Park Operator get one 403 for every refusal; others keep today's 400.
+    const invalidCode = claims.facilities ? 403 : 400;
+
     if (!bookingId || !hash) {
       await writeAuditLog(claims.sub, bookingId || 'unknown', 'QR_VERIFY_FAILED', {
         reason: 'Missing parameters',
@@ -93,7 +97,7 @@ exports.handler = async (event, context) => {
         reason: 'Invalid bookingId format',
         timestamp
       }, marshall, batchWriteData, AUDIT_TABLE_NAME);
-      return sendInvalidQRResponse(context);
+      return sendInvalidQRResponse(context, invalidCode);
     }
 
     // Validate hash format (16 hexadecimal characters)
@@ -103,7 +107,7 @@ exports.handler = async (event, context) => {
         reason: 'Invalid hash format',
         timestamp
       }, marshall, batchWriteData, AUDIT_TABLE_NAME);
-      return sendInvalidQRResponse(context);
+      return sendInvalidQRResponse(context, invalidCode);
     }
 
     logger.info("Verifying QR code", { bookingId, userId: claims.sub });
@@ -120,17 +124,17 @@ exports.handler = async (event, context) => {
         reason: 'Booking not found',
         timestamp
       }, marshall, batchWriteData, AUDIT_TABLE_NAME);
-      return sendInvalidQRResponse(context);
+      return sendInvalidQRResponse(context, invalidCode);
     }
 
-    if (!booking) {
+    if (booking?.schema !== 'booking') {
       // Return same generic error as invalid hash to prevent enumeration
       logger.warn("Booking not found (null result)", { bookingId });
       await writeAuditLog(claims.sub, bookingId, 'QR_VERIFY_FAILED', {
         reason: 'Booking not found (null)',
         timestamp
       }, marshall, batchWriteData, AUDIT_TABLE_NAME);
-      return sendInvalidQRResponse(context);
+      return sendInvalidQRResponse(context, invalidCode);
     }
 
     // Validate the hash (after confirming booking exists)
@@ -145,10 +149,22 @@ exports.handler = async (event, context) => {
         status: booking.status,
         timestamp
       }, marshall, batchWriteData, AUDIT_TABLE_NAME);
-      return sendInvalidQRResponse(context);
+      return sendInvalidQRResponse(context, invalidCode);
     }
 
     logger.info("QR code hash validated successfully", { bookingId, verifiedBy: claims.sub });
+
+    try {
+      checkFacilityScope(event, 'parkStaff', booking.facilityKeys, booking.collectionId);
+    } catch (scopeError) {
+      logger.warn("QR verification out of scope", { bookingId, verifiedBy: claims.sub });
+      await writeAuditLog(claims.sub, bookingId, 'QR_VERIFY_FAILED', {
+        reason: 'Out of scope',
+        detail: scopeError.message,
+        timestamp
+      }, marshall, batchWriteData, AUDIT_TABLE_NAME);
+      return sendInvalidQRResponse(context, 403);
+    }
 
     // Calculate party size using utility function
     const partySize = calculatePartySize(booking.partyInformation);
