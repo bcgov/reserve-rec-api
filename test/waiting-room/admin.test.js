@@ -563,6 +563,54 @@ describe('toggle-mode2 handler', () => {
     expect(updatedNames).toEqual(['WaitingRoomViewerFn-wr', 'FrontDoorViewerFn-fd']);
   });
 
+  describe('published viewer function (reserve-rec-public#1036)', () => {
+    // Activate on both targets, then run the code each UpdateFunction call published.
+    let standalone;
+    let frontDoor;
+    beforeEach(async () => {
+      process.env.FRONT_DOOR_VIEWER_FUNCTION_NAME = 'FrontDoorViewerFn-fd';
+      await handler({ body: JSON.stringify({ active: true }) });
+      delete process.env.FRONT_DOOR_VIEWER_FUNCTION_NAME;
+      const fns = Object.fromEntries(mockCFSend.mock.calls
+        .map(([cmd]) => cmd)
+        .filter((cmd) => cmd.__cmd === 'Update')
+        .map((cmd) => [cmd.Name, new Function(`${Buffer.from(cmd.FunctionCode).toString()}\nreturn handler;`)()]));
+      standalone = fns['WaitingRoomViewerFn-wr'];
+      frontDoor = fns['FrontDoorViewerFn-fd'];
+    });
+    const viewerEvent = (uri, cookies = {}) => ({ request: { uri, querystring: {}, cookies } });
+    const admitted = { 'bcparks-admission': { value: 'token' } };
+
+    it('redirects an unadmitted gated request to the waiting room, keeping the destination', async () => {
+      // A rewrite would leave the browser on /dayuse/cart, and waitingroom.js would
+      // build its API path from that (/dayuse/cartapi/config).
+      expect(await frontDoor(viewerEvent('/dayuse/cart'))).toEqual({
+        statusCode: 302,
+        statusDescription: 'Found',
+        headers: { location: { value: '/dayuse/waitingroom.html?returnUrl=%2Fdayuse%2Fcart' } },
+      });
+      expect((await standalone(viewerEvent('/checkout/step-2'))).headers.location.value)
+        .toBe('/waitingroom.html?returnUrl=%2Fcheckout%2Fstep-2');
+    });
+
+    it('lets an admitted request through', async () => {
+      expect(await frontDoor(viewerEvent('/dayuse/cart', admitted)))
+        .toMatchObject({ uri: '/dayuse/index.html' });
+      expect(await standalone(viewerEvent('/cart', admitted))).toMatchObject({ uri: '/cart' });
+    });
+
+    it('serves the waiting room page itself, so the redirect cannot loop', async () => {
+      expect(await frontDoor(viewerEvent('/dayuse/waitingroom.html')))
+        .toMatchObject({ uri: '/dayuse/waitingroom.html' });
+      expect(await standalone(viewerEvent('/waitingroom.html'))).toMatchObject({ uri: '/waitingroom.html' });
+    });
+
+    it('leaves pages that are not gated alone', async () => {
+      expect(await frontDoor(viewerEvent('/dayuse/search'))).toMatchObject({ uri: '/dayuse/index.html' });
+      expect(await standalone(viewerEvent('/search'))).toMatchObject({ uri: '/search' });
+    });
+  });
+
   it('deactivates Mode 2 (active: false) — closes all releasing Mode 2 queues', async () => {
     db.scanQueuesByStatus.mockResolvedValue([
       { pk: 'QUEUE#MODE2#global#1#2026-03-05', queueStatus: 'releasing' },
