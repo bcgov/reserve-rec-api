@@ -36,6 +36,8 @@ exports.handler = async (event) => {
       ...(q.releaseMode != null && { releaseMode: q.releaseMode }),
       ...(q.lastReleasedAt != null && { lastReleasedAt: q.lastReleasedAt }),
       ...(q.firstReleaseAt != null && { firstReleaseAt: q.firstReleaseAt }),
+      ...(q.autoOffAt != null && { autoOffAt: q.autoOffAt }),
+      ...(q.scheduleId != null && { scheduleId: q.scheduleId }),
     }));
 
     return sendResponse(200, { queues: result, count: result.length }, 'Success');

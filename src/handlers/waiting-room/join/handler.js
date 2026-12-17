@@ -24,10 +24,10 @@ const {
   getActiveMode2QueueId,
 } = require('../utils/dynamodb');
 const { accountStatus } = require('/opt/accountStatus');
+const { MODE2_COLLECTION_ID, facilityScope } = require('../utils/offerings');
 
 const MAX_ENTRIES_PER_IP = parseInt(process.env.MAX_ENTRIES_PER_IP || '4', 10);
 const TTL_BUFFER_HOURS = 25; // Entry TTL: queue openingTime + 25h (covers post-close cleanup)
-const MODE2_COLLECTION_ID = 'MODE2';
 
 // Errors from fetching or reading Cognito's JWKS, not from the token itself. An unknown
 // kid counts too: right after a key rotation the cached JWKS lacks the new key.
@@ -156,8 +156,11 @@ exports.handler = async (event, context) => {
       }
     }
 
-    // Joining here abandons any place held in another queue; only once every check has passed.
-    for (const entry of existingEntries) {
+    const facilityKey = isMode2 ? queueMeta.facilityKey : `${collectionId}#${activityType}#${activityId}`;
+    const offering = facilityScope(facilityKey).off;
+
+    // Joining here abandons any place held in another queue of the same offering; only once every check has passed.
+    for (const entry of existingEntries.filter(e => facilityScope(e.facilityKey).off === offering)) {
       await abandonQueueEntry(entry.pk, userId);
       await incrementAbandonedCount(entry.pk, 1);
       logger.info(`Abandoned previous queue entry: ${entry.pk} for user ${userId}`);
@@ -168,8 +171,6 @@ exports.handler = async (event, context) => {
     const now = Math.floor(Date.now() / 1000);
     const openingTimeUnix = Math.floor(new Date(queueMeta.openingTime).getTime() / 1000);
     const entryTtl = Math.max(now, openingTimeUnix) + TTL_BUFFER_HOURS * 3600;
-
-    const facilityKey = isMode2 ? queueMeta.facilityKey : `${collectionId}#${activityType}#${activityId}`;
 
     const entry = {
       pk: queueId,

@@ -1,7 +1,11 @@
 'use strict';
 
 const { Exception, logger, sendResponse, checkAuthContext } = require('/opt/base');
-const { buildQueueId, createQueueMeta, getQueueMeta, putQueueMeta } = require('../utils/dynamodb');
+const { buildQueueId, createQueueMeta, getQueueMeta, putQueueMeta, getActiveMode2Meta, listMode2Schedules } = require('../utils/dynamodb');
+const { DAYUSE, MODE2_COLLECTION_ID, offeringFor, mode2Offering } = require('../utils/offerings');
+const { autoOffMs } = require('../utils/mode2');
+const { scheduleForDate, runTimes } = require('../utils/mode2-schedule');
+const { localDate, localDateTime } = require('../utils/local-time');
 
 const TTL_BUFFER_HOURS = 48; // Queue META TTL: openingTime + 48h
 
@@ -23,9 +27,30 @@ exports.handler = async (event) => {
     if (!collectionId || !activityType || !activityId) {
       throw new Exception('Missing required fields: collectionId, activityType, activityId', { code: 400 });
     }
+    // Mode 2 owns the QUEUE#MODE2 prefix: turning it off closes every queue under it.
+    if (String(collectionId).startsWith(MODE2_COLLECTION_ID)) {
+      throw new Exception(`collectionId must not start with ${MODE2_COLLECTION_ID}; it is reserved for Mode 2`, { code: 400 });
+    }
     if (!Array.isArray(openingTimes) || openingTimes.length === 0) {
       throw new Exception('openingTimes must be a non-empty array of { startDate, openingTime }', { code: 400 });
     }
+
+    // Mode 1 and Mode 2 don't run together: no facility queue opens while its offering's Mode 2 is on or scheduled.
+    const offering = offeringFor(activityType);
+    const mode2Meta = await getActiveMode2Meta();
+    const mode2OffMs = mode2Meta && mode2Offering(mode2Meta) === offering ? autoOffMs(mode2Meta) : null;
+    // Schedules are day use's until Mode 2 is keyed by offering.
+    const schedules = offering === DAYUSE ? await listMode2Schedules() : [];
+    const mode2Overlap = (openingTimeMs) => {
+      if (mode2OffMs && openingTimeMs < mode2OffMs) return `Mode 2 is on until ${localDateTime(mode2OffMs)}`;
+      const date = localDate(openingTimeMs);
+      const schedule = scheduleForDate(schedules, date);
+      if (!schedule) return null;
+      const { onMs, offMs } = runTimes(schedule, date);
+      return openingTimeMs >= onMs && openingTimeMs < offMs
+        ? `A Mode 2 schedule runs from ${localDateTime(onMs)} to ${localDateTime(offMs).slice(11)}`
+        : null;
+    };
 
     const created = [];
     const errors = [];
@@ -39,6 +64,12 @@ exports.handler = async (event) => {
       const openingTimeMs = new Date(openingTime).getTime();
       if (isNaN(openingTimeMs)) {
         errors.push({ startDate, reason: `Invalid openingTime: ${openingTime}` });
+        continue;
+      }
+
+      const overlap = mode2Overlap(openingTimeMs);
+      if (overlap) {
+        errors.push({ startDate, reason: `${overlap} (Pacific); a facility queue can't open during Mode 2` });
         continue;
       }
 

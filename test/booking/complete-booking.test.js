@@ -318,6 +318,21 @@ describe("generateEmailParams", () => {
     expect(params.location.parkName).toBe("Golden Ears Park");
   });
 
+  it("links a backcountry booking to the backcountry app", async () => {
+    routeRunQuery();
+    process.env.PUBLIC_FRONTEND_DOMAIN = "reserve.example.ca/dayuse";
+
+    const dayuse = await generateEmailParams(storedBooking());
+    expect(dayuse.booking.accountBookingUrl).toBe("https://reserve.example.ca/dayuse/account/bookings/bk-1");
+
+    routeRunQuery();
+    const backcountry = await generateEmailParams(storedBooking({ activityType: "backcountryCamp" }));
+    expect(backcountry.booking).toMatchObject({
+      accountBookingUrl: "https://reserve.example.ca/backcountry/account/bookings/bk-1",
+      cancellationUrl: "https://reserve.example.ca/backcountry/account/bookings/cancel/bk-1",
+    });
+  });
+
   it("falls back to plain dates, the collectionId and no links when lookups give nothing", async () => {
     routeRunQuery({
       bookingDates: [{ date: "2026-06-12", quantity: 1 }],
