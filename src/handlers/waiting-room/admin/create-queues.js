@@ -2,6 +2,7 @@
 
 const { Exception, logger, sendResponse, checkAuthContext } = require('/opt/base');
 const { buildQueueId, createQueueMeta, getQueueMeta, putQueueMeta } = require('../utils/dynamodb');
+const { MODE2_COLLECTION_ID } = require('../utils/offerings');
 
 const TTL_BUFFER_HOURS = 48; // Queue META TTL: openingTime + 48h
 
@@ -22,6 +23,10 @@ exports.handler = async (event) => {
 
     if (!collectionId || !activityType || !activityId) {
       throw new Exception('Missing required fields: collectionId, activityType, activityId', { code: 400 });
+    }
+    // Mode 2 owns the QUEUE#MODE2 prefix: turning it off closes every queue under it.
+    if (String(collectionId).startsWith(MODE2_COLLECTION_ID)) {
+      throw new Exception(`collectionId must not start with ${MODE2_COLLECTION_ID}; it is reserved for Mode 2`, { code: 400 });
     }
     if (!Array.isArray(openingTimes) || openingTimes.length === 0) {
       throw new Exception('openingTimes must be a non-empty array of { startDate, openingTime }', { code: 400 });

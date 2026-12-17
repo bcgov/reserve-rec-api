@@ -25,6 +25,15 @@ describe('token utilities', () => {
       expect(payload.exp - payload.iat).toBe(15 * 60);
     });
 
+    it.each([
+      ['a day-use Mode 1', 'coll#dayuse#1', { off: 'dayuse', m: 1 }],
+      ['a backcountry Mode 1', 'coll#backcountryCamp#1', { off: 'backcountry', m: 1 }],
+      ['the Mode 2', 'MODE2#global#1', { off: 'dayuse', m: 2 }],
+    ])('signs the offering and mode of %s queue', (_, facilityKey, scope) => {
+      const payload = validateToken(generateToken('user-123', facilityKey, '2025-06-15', SECRET), SECRET);
+      expect({ off: payload.off, m: payload.m }).toEqual(scope);
+    });
+
     it('uses unique nonces for two tokens generated at the same time', () => {
       const t1 = generateToken('user', 'fk', 'dk', SECRET);
       const t2 = generateToken('user', 'fk', 'dk', SECRET);

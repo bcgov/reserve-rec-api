@@ -118,6 +118,7 @@ describe('WaitingRoom JOIN handler', () => {
   it('abandons previous queue entry when joining a new queue', async () => {
     const otherQueueEntry = {
       pk: 'QUEUE#other#camping#sites#2025-06-16',
+      facilityKey: 'other#camping#sites',
       userId: 'test-user-123',
       status: 'waiting',
       joinedAt: 1000000,
@@ -127,6 +128,16 @@ describe('WaitingRoom JOIN handler', () => {
     await handler(makeEvent(), {});
     expect(db.abandonQueueEntry).toHaveBeenCalledWith(otherQueueEntry.pk, 'test-user-123');
     expect(db.incrementAbandonedCount).toHaveBeenCalledWith(otherQueueEntry.pk, 1);
+    expect(db.putQueueEntry).toHaveBeenCalled();
+  });
+
+  it("keeps a place held in another offering's queue", async () => {
+    const dayUseEntry = { pk: 'QUEUE#other#camping#sites#2025-06-16', facilityKey: 'other#camping#sites', status: 'waiting' };
+    db.queryEntriesByUserId.mockResolvedValue([dayUseEntry]);
+
+    await handler(makeEvent({ ...validBody, activityType: 'backcountryCamp' }), {});
+
+    expect(db.abandonQueueEntry).not.toHaveBeenCalled();
     expect(db.putQueueEntry).toHaveBeenCalled();
   });
 

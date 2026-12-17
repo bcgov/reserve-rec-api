@@ -177,6 +177,13 @@ describe('create-queues handler', () => {
     expect(res.statusCode).toBe(400);
   });
 
+  it('refuses a Mode 1 queue in the MODE2 collection', async () => {
+    db.createQueueMeta.mockResolvedValue({});
+    const res = await handler({ body: JSON.stringify({ ...validBody, collectionId: 'MODE2' }) });
+    expect(res.statusCode).toBe(400);
+    expect(db.createQueueMeta).not.toHaveBeenCalled();
+  });
+
   it('returns 400 when openingTimes is empty array', async () => {
     const res = await handler({ body: JSON.stringify({ ...validBody, openingTimes: [] }) });
     expect(res.statusCode).toBe(400);
