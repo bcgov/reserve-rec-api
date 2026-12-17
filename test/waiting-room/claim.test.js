@@ -111,6 +111,15 @@ describe('WaitingRoom CLAIM handler', () => {
     });
   });
 
+  it("sets a backcountry queue's admission under backcountry's cookie", async () => {
+    const bcQueueId = 'QUEUE#MODE2#backcountry#1#2025-06-15';
+    db.getQueueEntry.mockResolvedValue({ ...validEntry, pk: bcQueueId, facilityKey: 'MODE2#backcountry#1' });
+    const result = await handler(makeEvent({ queueId: bcQueueId }));
+    expect(result.headers['Set-Cookie']).toMatch(/^bcparks-admission-backcountry=/);
+    expect(validateToken(parseAdmissionCookie(result.headers['Set-Cookie'], 'backcountry'), 'test-hmac-key'))
+      .toMatchObject({ off: 'backcountry', m: 2 });
+  });
+
   it('returns facilityKey, dateKey, tokenExpiry in response body', async () => {
     const result = await handler(makeEvent(), {});
     const body = JSON.parse(result.body);

@@ -12,6 +12,7 @@ const {
   ConditionalCheckFailedException,
 } = require('@aws-sdk/client-dynamodb');
 const { marshall, unmarshall } = require('@aws-sdk/util-dynamodb');
+const { DAYUSE, OFFERING_IDS, queueOffering } = require('./offerings');
 
 const TABLE_NAME = process.env.WAITING_ROOM_TABLE_NAME;
 const REGION = process.env.AWS_REGION || 'ca-central-1';
@@ -209,32 +210,33 @@ async function decrementAdmittedCount(queueId, count) {
 }
 
 // ─── Active Mode 2 pointer ─────────────────────────────────────────────────────
-// One item naming the active Mode 2 queue, so readers never rebuild its id from the clock.
+// One item per offering naming its active Mode 2 queue, so readers never rebuild its id from the clock.
 
-const MODE2_POINTER_KEY = { pk: 'MODE2', sk: 'ACTIVE' };
+const mode2PointerKey = offering => ({ pk: 'MODE2', sk: OFFERING_IDS[offering].mode2PointerSk });
 
 /**
- * Returns the active Mode 2 queueId, or null when Mode 2 is off.
+ * Returns the offering's active Mode 2 queueId, or null when its Mode 2 is off.
  */
-async function getActiveMode2QueueId() {
+async function getActiveMode2QueueId(offering = DAYUSE) {
   const result = await getClient().send(new GetItemCommand({
     TableName: TABLE_NAME,
-    Key: marshall(MODE2_POINTER_KEY),
+    Key: marshall(mode2PointerKey(offering)),
   }));
   return result.Item ? unmarshall(result.Item).queueId : null;
 }
 
+/** Points the queue's own offering at it. */
 async function setActiveMode2QueueId(queueId) {
   await getClient().send(new PutItemCommand({
     TableName: TABLE_NAME,
-    Item: marshall({ ...MODE2_POINTER_KEY, queueId, updatedAt: Math.floor(Date.now() / 1000) }),
+    Item: marshall({ ...mode2PointerKey(queueOffering(queueId)), queueId, updatedAt: Math.floor(Date.now() / 1000) }),
   }));
 }
 
-async function clearActiveMode2QueueId() {
+async function clearActiveMode2QueueId(offering = DAYUSE) {
   await getClient().send(new DeleteItemCommand({
     TableName: TABLE_NAME,
-    Key: marshall(MODE2_POINTER_KEY),
+    Key: marshall(mode2PointerKey(offering)),
   }));
 }
 
@@ -245,7 +247,7 @@ async function restoreActiveMode2QueueId(queueId) {
   try {
     await getClient().send(new PutItemCommand({
       TableName: TABLE_NAME,
-      Item: marshall({ ...MODE2_POINTER_KEY, queueId, updatedAt: Math.floor(Date.now() / 1000) }),
+      Item: marshall({ ...mode2PointerKey(queueOffering(queueId)), queueId, updatedAt: Math.floor(Date.now() / 1000) }),
       ConditionExpression: 'attribute_not_exists(pk)',
     }));
     return true;
@@ -256,22 +258,23 @@ async function restoreActiveMode2QueueId(queueId) {
 }
 
 const ACTIVE_MODE2_CACHE_MS = 5000;
-let activeMode2Cache = null;
+const activeMode2Cache = new Map();
 
-/** The active Mode 2 queue's META, or null when Mode 2 is off or its queue is closed.
+/** The offering's active Mode 2 queue META, or null when its Mode 2 is off or its queue is closed.
  *  Every booking reads this, so answers are cached per container for 5 s; a failed read is not cached. */
-async function getActiveMode2Meta() {
+async function getActiveMode2Meta(offering = DAYUSE) {
   const now = Date.now();
-  if (activeMode2Cache && activeMode2Cache.expires > now) return activeMode2Cache.meta;
-  const queueId = await getActiveMode2QueueId();
+  const cached = activeMode2Cache.get(offering);
+  if (cached && cached.expires > now) return cached.meta;
+  const queueId = await getActiveMode2QueueId(offering);
   const meta = queueId ? await getQueueMeta(queueId) : null;
   const active = meta && meta.queueStatus !== 'closed' ? meta : null;
-  activeMode2Cache = { meta: active, expires: now + ACTIVE_MODE2_CACHE_MS };
+  activeMode2Cache.set(offering, { meta: active, expires: now + ACTIVE_MODE2_CACHE_MS });
   return active;
 }
 
 function clearActiveMode2Cache() {
-  activeMode2Cache = null;
+  activeMode2Cache.clear();
 }
 
 /**
@@ -296,11 +299,12 @@ async function claimMode2Release(queueId, readLastReleasedAt, now) {
   }
 }
 
-// ─── Mode 2 schedules (pk=MODE2SCHEDULE, sk=<id>) and runs (pk=MODE2RUN, sk=<local date>) ───
+// ─── Mode 2 schedules (pk=MODE2SCHEDULE, sk=<id>) and runs (pk=the offering's mode2RunPk, sk=<local date>) ───
 // Neither has sk=META or an ENTRY# sk, so the queue and entry scans skip them.
+// A schedule without `offering` is day use's.
 
 const MODE2_SCHEDULE_PK = 'MODE2SCHEDULE';
-const MODE2_RUN_PK = 'MODE2RUN';
+const mode2RunPk = offering => OFFERING_IDS[offering].mode2RunPk;
 const MODE2_RUN_TTL_SECONDS = 30 * 24 * 60 * 60;
 
 async function queryAll(params) {
@@ -317,13 +321,13 @@ async function queryAll(params) {
 
 const stripKeys = ({ pk, sk, ...rest }) => rest;
 
-async function listMode2Schedules() {
+async function listMode2Schedules(offering = DAYUSE) {
   const items = await queryAll({
     TableName: TABLE_NAME,
     KeyConditionExpression: 'pk = :pk',
     ExpressionAttributeValues: marshall({ ':pk': MODE2_SCHEDULE_PK }),
   });
-  return items.map(stripKeys);
+  return items.filter(s => (s.offering ?? DAYUSE) === offering).map(stripKeys);
 }
 
 async function getMode2Schedule(scheduleId) {
@@ -366,30 +370,30 @@ async function deleteMode2Schedule(scheduleId) {
   }
 }
 
-async function getMode2Run(date) {
+async function getMode2Run(date, offering = DAYUSE) {
   const result = await getClient().send(new GetItemCommand({
     TableName: TABLE_NAME,
-    Key: marshall({ pk: MODE2_RUN_PK, sk: date }),
+    Key: marshall({ pk: mode2RunPk(offering), sk: date }),
   }));
   return result.Item ? stripKeys(unmarshall(result.Item)) : null;
 }
 
 /** Runs on or after `fromDate`, newest first. */
-async function listMode2Runs(fromDate) {
+async function listMode2Runs(fromDate, offering = DAYUSE) {
   const items = await queryAll({
     TableName: TABLE_NAME,
     KeyConditionExpression: 'pk = :pk AND sk >= :from',
-    ExpressionAttributeValues: marshall({ ':pk': MODE2_RUN_PK, ':from': fromDate }),
+    ExpressionAttributeValues: marshall({ ':pk': mode2RunPk(offering), ':from': fromDate }),
     ScanIndexForward: false,
   });
   return items.map(stripKeys);
 }
 
 /** Records a date's `on` or `off` outcome ({ result, message, at }), keeping the other one. */
-async function recordMode2Run(date, step, outcome, { scheduleId, queueId }) {
+async function recordMode2Run(date, step, outcome, { scheduleId, queueId }, offering = DAYUSE) {
   await getClient().send(new UpdateItemCommand({
     TableName: TABLE_NAME,
-    Key: marshall({ pk: MODE2_RUN_PK, sk: date }),
+    Key: marshall({ pk: mode2RunPk(offering), sk: date }),
     UpdateExpression: `SET #step = :outcome, #date = :date, scheduleId = :scheduleId, #ttl = :ttl${queueId ? ', queueId = :queueId' : ''}`,
     ExpressionAttributeNames: { '#step': step, '#date': 'date', '#ttl': 'ttl' },
     ExpressionAttributeValues: marshall({

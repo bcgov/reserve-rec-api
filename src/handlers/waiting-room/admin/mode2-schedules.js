@@ -12,6 +12,7 @@ const {
 } = require('../utils/dynamodb');
 const { nextRun, validateSchedule } = require('../utils/mode2-schedule');
 const { localDate, addDays } = require('../utils/local-time');
+const { DAYUSE, parseOffering } = require('../utils/offerings');
 
 const RECENT_RUN_DAYS = 3;
 
@@ -23,11 +24,11 @@ const toRun = r => ({
   off: r.off ? { result: r.off.result, message: r.off.message, at: r.off.at } : null,
 });
 
-async function list(nowMs) {
+async function list(offering, nowMs) {
   const today = localDate(nowMs);
   const [schedules, runs] = await Promise.all([
-    listMode2Schedules(),
-    listMode2Runs(addDays(today, 1 - RECENT_RUN_DAYS)),
+    listMode2Schedules(offering),
+    listMode2Runs(addDays(today, 1 - RECENT_RUN_DAYS), offering),
   ]);
   return sendResponse(200, {
     schedules: schedules.map(s => ({
@@ -40,11 +41,12 @@ async function list(nowMs) {
 }
 
 async function create(body, adminId, nowMs) {
-  const [others, todayRun] = await Promise.all([listMode2Schedules(), getMode2Run(localDate(nowMs))]);
+  const offering = parseOffering(body.offering);
+  const [others, todayRun] = await Promise.all([listMode2Schedules(offering), getMode2Run(localDate(nowMs), offering)]);
   const fields = validateSchedule(body, { others, todayRun, nowMs });
   const at = new Date(nowMs).toISOString();
   const schedule = {
-    scheduleId: randomUUID(), ...fields, createdBy: adminId, updatedBy: adminId, createdAt: at, updatedAt: at,
+    scheduleId: randomUUID(), offering, ...fields, createdBy: adminId, updatedBy: adminId, createdAt: at, updatedAt: at,
   };
   await putMode2Schedule(schedule);
   logger.info(`Mode 2 schedule ${schedule.scheduleId} created by ${adminId}`, { schedule });
@@ -58,11 +60,14 @@ async function update(scheduleId, body, adminId, nowMs) {
   const stale = new Exception('The schedule was changed by someone else; reload it and try again', { code: 409 });
   if (body.updatedAt !== existing.updatedAt) throw stale;
 
-  const [all, todayRun] = await Promise.all([listMode2Schedules(), getMode2Run(localDate(nowMs))]);
+  // A schedule keeps the offering it was created for.
+  const offering = existing.offering ?? DAYUSE;
+  const [all, todayRun] = await Promise.all([listMode2Schedules(offering), getMode2Run(localDate(nowMs), offering)]);
   const others = all.filter(s => s.scheduleId !== scheduleId);
   const fields = validateSchedule(body, { others, todayRun, nowMs, existing });
   const schedule = {
     scheduleId,
+    offering,
     ...fields,
     createdBy: existing.createdBy,
     createdAt: existing.createdAt,
@@ -90,7 +95,7 @@ exports.handler = async (event) => {
     const body = () => JSON.parse(event?.body || '{}');
 
     switch (event?.httpMethod) {
-      case 'GET': return await list(nowMs);
+      case 'GET': return await list(parseOffering(event?.queryStringParameters?.offering), nowMs);
       case 'POST': return await create(body(), adminId, nowMs);
       case 'PUT': return await update(scheduleId, body(), adminId, nowMs);
       case 'DELETE': return await remove(scheduleId, adminId);

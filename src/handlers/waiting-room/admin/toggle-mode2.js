@@ -8,6 +8,7 @@ const {
   parseBatchSettings,
   parseStayOnMinutes,
 } = require('../utils/mode2');
+const { parseOffering } = require('../utils/offerings');
 
 const MAX_FIRST_RELEASE_AHEAD_MS = 24 * 60 * 60 * 1000;
 
@@ -23,12 +24,14 @@ exports.handler = async (event) => {
       throw new Exception('Missing required field: active (boolean)', { code: 400 });
     }
 
+    const offering = parseOffering(body.offering);
     const { batchSize, releaseIntervalSeconds, releaseMode } = parseBatchSettings(body);
 
     if (!body.active) {
-      const result = await deactivateMode2();
-      logger.info(`Mode 2 toggled: active=false by ${authContext?.sub}, functions=${result.functionNames.join(', ')}`);
+      const result = await deactivateMode2(offering);
+      logger.info(`${offering} Mode 2 toggled: active=false by ${authContext?.sub}, functions=${result.functionNames.join(', ')}`);
       return sendResponse(200, {
+        offering,
         active: false,
         functionName: result.functionNames[0],
         ...result,
@@ -57,10 +60,11 @@ exports.handler = async (event) => {
     const stayOnMinutes = parseStayOnMinutes(body.stayOnMinutes);
     const autoOffAt = autoOffAtFrom(firstReleaseAt ? Date.parse(firstReleaseAt) : Date.now(), stayOnMinutes);
 
-    const result = await activateMode2({ batchSize, releaseIntervalSeconds, releaseMode, firstReleaseAt, autoOffAt });
-    logger.info(`Mode 2 toggled: active=true by ${authContext?.sub}, functions=${result.functionNames.join(', ')}`);
+    const result = await activateMode2({ offering, batchSize, releaseIntervalSeconds, releaseMode, firstReleaseAt, autoOffAt });
+    logger.info(`${offering} Mode 2 toggled: active=true by ${authContext?.sub}, functions=${result.functionNames.join(', ')}`);
 
     return sendResponse(200, {
+      offering,
       active: true,
       functionName: result.functionNames[0],
       ...result,
