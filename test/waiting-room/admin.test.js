@@ -33,6 +33,8 @@ jest.mock('../../src/handlers/waiting-room/utils/dynamodb', () => ({
   getActiveMode2QueueId: jest.fn(),
   setActiveMode2QueueId: jest.fn(),
   clearActiveMode2QueueId: jest.fn(),
+  getActiveMode2Meta: jest.fn(),
+  listMode2Schedules: jest.fn().mockResolvedValue([]),
 }));
 
 // Persistent CF send mock so the cached CloudFrontClient singleton reuses it
@@ -182,6 +184,49 @@ describe('create-queues handler', () => {
     const res = await handler({ body: JSON.stringify({ ...validBody, collectionId: 'MODE2' }) });
     expect(res.statusCode).toBe(400);
     expect(db.createQueueMeta).not.toHaveBeenCalled();
+  });
+
+  describe('while Mode 2 is on', () => {
+    const mode2Meta = { facilityKey: 'MODE2#global#1', queueStatus: 'releasing', autoOffAt: '2025-06-01T16:00:00Z' };
+    const body = {
+      ...validBody,
+      openingTimes: [
+        { startDate: '2025-06-15', openingTime: '2025-06-01T15:59:00Z' },
+        { startDate: '2025-06-16', openingTime: '2025-06-01T16:00:00Z' },
+      ],
+    };
+
+    it('refuses a facility queue that opens before Mode 2 turns off', async () => {
+      db.getActiveMode2Meta.mockResolvedValueOnce(mode2Meta);
+      db.createQueueMeta.mockResolvedValue({});
+      const res = JSON.parse((await handler({ body: JSON.stringify(body) })).body);
+      expect(res.data.created.map(c => c.startDate)).toEqual(['2025-06-16']);
+      expect(res.data.errors[0]).toMatchObject({ startDate: '2025-06-15', reason: expect.stringMatching(/^Mode 2 is on until 2025-06-01 09:00 \(Pacific\); a facility queue can't open during Mode 2$/) });
+    });
+
+    it('refuses a facility queue that opens during a scheduled Mode 2 run', async () => {
+      // 06:50 to 07:31 UTC-7: on at 06:50, first release 07:01, on for 30 minutes after.
+      db.listMode2Schedules.mockResolvedValueOnce([
+        { kind: 'daily', enabled: true, startDate: '2025-06-01', onAt: '06:50', firstReleaseAt: '07:01', stayOnMinutes: 30 },
+      ]);
+      db.createQueueMeta.mockResolvedValue({});
+      const res = JSON.parse((await handler({ body: JSON.stringify({
+        ...validBody,
+        openingTimes: [
+          { startDate: '2025-06-15', openingTime: '2025-06-10T14:00:00Z' },
+          { startDate: '2025-06-16', openingTime: '2025-06-10T14:31:00Z' },
+        ],
+      }) })).body);
+      expect(res.data.created.map(c => c.startDate)).toEqual(['2025-06-16']);
+      expect(res.data.errors[0]).toMatchObject({ startDate: '2025-06-15', reason: expect.stringMatching(/^A Mode 2 schedule runs from 2025-06-10 06:50 to 07:31 \(Pacific\)/) });
+    });
+
+    it("creates another offering's queue", async () => {
+      db.getActiveMode2Meta.mockResolvedValueOnce(mode2Meta);
+      db.createQueueMeta.mockResolvedValue({});
+      const res = JSON.parse((await handler({ body: JSON.stringify({ ...body, activityType: 'backcountryCamp' }) })).body);
+      expect(res.data.created).toHaveLength(2);
+    });
   });
 
   it('returns 400 when openingTimes is empty array', async () => {
