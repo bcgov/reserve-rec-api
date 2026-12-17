@@ -6,7 +6,7 @@ const { batchTransactData, isTransactionConflict } = require("/opt/dynamodb");
 const { parseAdmissionCookie, validateToken } = require('../../waiting-room/utils/token');
 const { getHmacSigningKey } = require('../../waiting-room/utils/secrets');
 const { getQueueMeta, buildQueueId, getActiveMode2Meta } = require('../../waiting-room/utils/dynamodb');
-const { offeringFor, facilityScope, admissionSatisfies, DAYUSE_MODE2_FACILITY_KEY } = require('../../waiting-room/utils/offerings');
+const { offeringFor, mode2Offering, admissionSatisfies } = require('../../waiting-room/utils/offerings');
 const { GENERIC_FAILURE_MESSAGE, refused } = require('../refusals');
 
 const ADMISSION_REFUSALS = {
@@ -98,8 +98,7 @@ exports.handler = async (event, context) => {
         if (!mode1Open) {
           // Mode 2 holds only bookings of its own offering.
           const mode2Meta = await getActiveMode2Meta();
-          mode2On = !!mode2Meta
-            && facilityScope(mode2Meta.facilityKey || DAYUSE_MODE2_FACILITY_KEY).off === offeringFor(activityType);
+          mode2On = !!mode2Meta && mode2Offering(mode2Meta) === offeringFor(activityType);
         }
       } catch (err) {
         // Fail closed: a throttled read under load must not skip admission.

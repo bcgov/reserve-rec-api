@@ -29,6 +29,11 @@ function facilityScope(facilityKey) {
   return { off: offeringFor(activityType), m: 1 };
 }
 
+/** The offering an active Mode 2 queue holds; one from before offerings were recorded is day use's. */
+function mode2Offering(meta) {
+  return facilityScope(meta.facilityKey || DAYUSE_MODE2_FACILITY_KEY).off;
+}
+
 /** A token's offering and mode; a token without `off` predates the claims and is read from its facility key. */
 function tokenScope(payload) {
   return payload.off ? { off: payload.off, m: payload.m } : facilityScope(payload.fk);
@@ -58,9 +63,11 @@ function admissionSatisfies(payload, { activityType, facilityKey, startDate, mod
 }
 
 module.exports = {
+  DAYUSE,
   MODE2_COLLECTION_ID,
   DAYUSE_MODE2_FACILITY_KEY,
   offeringFor,
   facilityScope,
+  mode2Offering,
   admissionSatisfies,
 };
