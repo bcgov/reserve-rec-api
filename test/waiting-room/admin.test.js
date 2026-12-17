@@ -55,7 +55,7 @@ jest.mock('@aws-sdk/client-apigatewaymanagementapi', () => ({
   DeleteConnectionCommand: jest.fn((args) => ({ __cmd: 'Delete', ...args })),
 }));
 
-const { sendResponse, checkAuthContext } = require('/opt/base');
+const { sendResponse, checkAuthContext, logger } = require('/opt/base');
 const db = require('../../src/handlers/waiting-room/utils/dynamodb');
 // CloudFrontClient import not needed directly — we use mockCFSend
 
@@ -664,6 +664,21 @@ describe('toggle-mode2 handler', () => {
     );
     // one PostToConnection + one DeleteConnection per entry
     expect(mockWsSend).toHaveBeenCalledTimes(4);
+  });
+
+  it('logs the error name and HTTP status when a queueClosed push fails', async () => {
+    process.env.WEBSOCKET_MANAGEMENT_ENDPOINT = 'https://ws.example.com/ws';
+    db.scanQueuesByStatus.mockResolvedValue([{ pk: 'QUEUE#MODE2#global#1#2026-03-05', queueStatus: 'releasing' }]);
+    db.queryQueueEntries.mockResolvedValue([
+      { pk: 'QUEUE#MODE2#global#1#2026-03-05', userId: 'user-1', connectionId: 'conn-1', status: 'waiting' },
+    ]);
+    db.updateQueueEntryStatus.mockResolvedValue({});
+    mockWsSend.mockRejectedValueOnce(Object.assign(new Error('UnknownError'), { name: 'Unknown', $metadata: { httpStatusCode: 410 } }));
+
+    const res = await handler({ body: JSON.stringify({ active: false }) });
+    delete process.env.WEBSOCKET_MANAGEMENT_ENDPOINT;
+    expect(res.statusCode).toBe(200);
+    expect(logger.warn).toHaveBeenCalledWith('Could not push queueClosed to conn-1: Unknown (HTTP 410): UnknownError');
   });
 
   describe('active Mode 2 pointer', () => {

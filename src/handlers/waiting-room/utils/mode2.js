@@ -138,6 +138,12 @@ function parseStayOnMinutes(value, { required = false } = {}) {
 
 // Updates and publishes each target's viewer function. Targets go one at a time;
 // the error names those already published so the operator can retry (idempotent).
+// The SDK reports some management API failures (such as a 410 with no body) as UnknownError; the status says which.
+function describeError(err) {
+  const status = err.$metadata?.httpStatusCode;
+  return `${err.name}${status ? ` (HTTP ${status})` : ''}: ${err.message}`;
+}
+
 async function publishViewerFunctions(targets, active, queueId) {
   const client = getCFClient();
   const comment = active ? `ACTIVE:${queueId}` : 'WR Mode 2 viewer-request gate — PASS-THROUGH';
@@ -260,12 +266,12 @@ async function deactivateMode2() {
         try {
           await wsClient.send(new PostToConnectionCommand({ ConnectionId: entry.connectionId, Data: closedMsg }));
         } catch (err) {
-          logger.warn(`Could not push queueClosed to ${entry.connectionId}: ${err.message}`);
+          logger.warn(`Could not push queueClosed to ${entry.connectionId}: ${describeError(err)}`);
         }
         try {
           await wsClient.send(new DeleteConnectionCommand({ ConnectionId: entry.connectionId }));
         } catch (err) {
-          logger.warn(`Could not delete connection ${entry.connectionId}: ${err.message}`);
+          logger.warn(`Could not delete connection ${entry.connectionId}: ${describeError(err)}`);
         }
       }
     }
