@@ -30,6 +30,7 @@ const { handler } = require('../../src/handlers/waiting-room/admin/mode2-schedul
 
 const MIN = 60 * 1000;
 const QUEUE_ID = 'QUEUE#MODE2#global#1#2026-12-17';
+const BC_QUEUE_ID = 'QUEUE#MODE2#backcountry#1#2026-12-17';
 
 const daily = {
   scheduleId: 'daily-1',
@@ -46,10 +47,14 @@ const daily = {
   enabled: true,
 };
 
+// Day use's run items, pointer and schedules; `bc` holds backcountry's. METAs are shared, as in the table.
 let runs;
 let pointer;
+let schedules;
+let bc;
 let metas;
 let emitted;
+const isBc = off => off === 'backcountry';
 
 const at = iso => Date.now.mockReturnValue(Date.parse(iso));
 const failedRunLines = () => emitted.filter(line => line.includes('"FailedRun"'));
@@ -63,24 +68,29 @@ beforeEach(() => {
   // A small table: the run items, the pointer and the queue METAs the scheduler reads and writes.
   runs = {};
   pointer = null;
+  schedules = [daily];
+  bc = { runs: {}, pointer: null, schedules: [] };
   metas = {};
-  db.getActiveMode2QueueId.mockImplementation(async () => pointer);
+  db.getActiveMode2QueueId.mockImplementation(async off => (isBc(off) ? bc.pointer : pointer));
   db.getQueueMeta.mockImplementation(async id => metas[id] ?? null);
-  db.getMode2Run.mockImplementation(async date => runs[date] ?? null);
-  db.recordMode2Run.mockImplementation(async (date, step, outcome, ids) => {
-    runs[date] = { ...runs[date], date, ...ids, [step]: outcome };
+  db.getMode2Run.mockImplementation(async (date, off) => (isBc(off) ? bc.runs : runs)[date] ?? null);
+  db.recordMode2Run.mockImplementation(async (date, step, outcome, ids, off) => {
+    const table = isBc(off) ? bc.runs : runs;
+    table[date] = { ...table[date], date, ...ids, [step]: outcome };
   });
-  db.listMode2Schedules.mockResolvedValue([daily]);
+  db.listMode2Schedules.mockImplementation(async off => (isBc(off) ? bc.schedules : schedules));
 
   activateMode2.mockImplementation(async (settings) => {
-    pointer = QUEUE_ID;
-    metas[QUEUE_ID] = { pk: QUEUE_ID, queueStatus: 'releasing', ...settings };
-    return { queueId: QUEUE_ID, functionNames: ['viewer'], publishedAt: 0 };
+    const queueId = isBc(settings.offering) ? BC_QUEUE_ID : QUEUE_ID;
+    if (isBc(settings.offering)) bc.pointer = queueId; else pointer = queueId;
+    metas[queueId] = { pk: queueId, queueStatus: 'releasing', ...settings };
+    return { queueId, functionNames: ['viewer'], publishedAt: 0 };
   });
-  deactivateMode2.mockImplementation(async () => {
-    metas[pointer].queueStatus = 'closed';
-    pointer = null;
-    return { queueId: QUEUE_ID, functionNames: ['viewer'], publishedAt: 0 };
+  deactivateMode2.mockImplementation(async (off) => {
+    const queueId = isBc(off) ? bc.pointer : pointer;
+    metas[queueId].queueStatus = 'closed';
+    if (isBc(off)) bc.pointer = null; else pointer = null;
+    return { queueId, functionNames: ['viewer'], publishedAt: 0 };
   });
 });
 
@@ -94,7 +104,7 @@ const turnedOnByHand = (extra = {}) => {
 };
 
 describe('turning off', () => {
-  beforeEach(() => db.listMode2Schedules.mockResolvedValue([]));
+  beforeEach(() => { schedules = []; });
 
   it('turns off a manual run once its autoOffAt passes, without a run item', async () => {
     turnedOnByHand({ autoOffAt: '2026-12-17T14:00:00.000Z' });
@@ -188,6 +198,7 @@ describe('turning on', () => {
     at('2026-12-17T13:55:20Z');
     await handler();
     expect(activateMode2).toHaveBeenCalledWith({
+      offering: 'dayuse',
       batchSize: 100,
       releaseIntervalSeconds: 120,
       releaseMode: 'auto',
@@ -253,7 +264,7 @@ describe('turning on', () => {
   });
 
   it('does not turn on a late retry within 2 minutes of the end time', async () => {
-    db.listMode2Schedules.mockResolvedValue([{ ...daily, releaseMode: 'manual', firstReleaseAt: undefined, stayOnMinutes: 15 }]);
+    schedules = [{ ...daily, releaseMode: 'manual', firstReleaseAt: undefined, stayOnMinutes: 15 }];
     activateMode2.mockRejectedValueOnce(new Error('CloudFront throttled'));
     at('2026-12-17T13:55:20Z');
     await handler();
@@ -265,7 +276,7 @@ describe('turning on', () => {
   });
 
   it('does nothing on a skip date', async () => {
-    db.listMode2Schedules.mockResolvedValue([{ ...daily, skipDates: ['2026-12-17'] }]);
+    schedules = [{ ...daily, skipDates: ['2026-12-17'] }];
     at('2026-12-17T13:56:00Z');
     await handler();
     expect(activateMode2).not.toHaveBeenCalled();
@@ -273,7 +284,7 @@ describe('turning on', () => {
 
   it('uses a once over the daily on its date, but not a paused once', async () => {
     const once = { ...daily, scheduleId: 'once-1', kind: 'once', date: '2026-12-17', onAt: '07:30', firstReleaseAt: '07:40' };
-    db.listMode2Schedules.mockResolvedValue([daily, once]);
+    schedules = [daily, once];
     at('2026-12-17T14:31:00Z');
     await handler();
     expect(activateMode2.mock.calls[0][0].scheduleId).toBe('once-1');
@@ -281,7 +292,7 @@ describe('turning on', () => {
     runs = {};
     pointer = null;
     activateMode2.mockClear();
-    db.listMode2Schedules.mockResolvedValue([daily, { ...once, enabled: false }]);
+    schedules = [daily, { ...once, enabled: false }];
     at('2026-12-17T13:56:00Z');
     await handler();
     expect(activateMode2.mock.calls[0][0].scheduleId).toBe('daily-1');
@@ -291,7 +302,7 @@ describe('turning on', () => {
     ['January', '2027-01-14'],
     ['July', '2027-07-14'],
   ])('reads schedule times as UTC-7 in %s', async (_month, date) => {
-    db.listMode2Schedules.mockResolvedValue([{ ...daily, startDate: '2026-12-01' }]);
+    schedules = [{ ...daily, startDate: '2026-12-01' }];
     at(`${date}T13:54:50Z`);
     await handler();
     expect(activateMode2).not.toHaveBeenCalled();
@@ -307,5 +318,42 @@ describe('turning on', () => {
     await handler();
     expect(deactivateMode2.mock.invocationCallOrder[0]).toBeLessThan(activateMode2.mock.invocationCallOrder[0]);
     expect(runs['2026-12-17'].on.result).toBe('ok');
+  });
+});
+
+describe('each offering', () => {
+  const bcDaily = { ...daily, scheduleId: 'bc-daily-1' };
+
+  it("turns each offering on from its own schedule and records its own run", async () => {
+    bc.schedules = [bcDaily];
+    at('2026-12-17T13:55:20Z');
+    await handler();
+    expect(activateMode2.mock.calls.map(([settings]) => [settings.offering, settings.scheduleId]))
+      .toEqual([['dayuse', 'daily-1'], ['backcountry', 'bc-daily-1']]);
+    expect(runs['2026-12-17']).toMatchObject({ scheduleId: 'daily-1', queueId: QUEUE_ID, on: { result: 'ok' } });
+    expect(bc.runs['2026-12-17']).toMatchObject({ scheduleId: 'bc-daily-1', queueId: BC_QUEUE_ID, on: { result: 'ok' } });
+  });
+
+  it('turns off only the offering whose end time has passed', async () => {
+    schedules = [];
+    turnedOnByHand({ autoOffAt: '2026-12-17T14:00:00.000Z' });
+    bc.pointer = BC_QUEUE_ID;
+    metas[BC_QUEUE_ID] = { pk: BC_QUEUE_ID, queueStatus: 'releasing', autoOffAt: '2026-12-17T15:00:00.000Z' };
+    at('2026-12-17T14:00:10Z');
+    await handler();
+    expect(deactivateMode2.mock.calls).toEqual([['dayuse']]);
+    expect(bc.pointer).toBe(BC_QUEUE_ID);
+  });
+
+  it('still runs the other offering when one fails, then fails the run', async () => {
+    bc.schedules = [bcDaily];
+    db.getActiveMode2QueueId.mockImplementation(async off => {
+      if (!isBc(off)) throw new Error('throttled');
+      return bc.pointer;
+    });
+    at('2026-12-17T13:55:20Z');
+    await expect(handler()).rejects.toThrow('throttled');
+    expect(activateMode2.mock.calls.map(([settings]) => settings.offering)).toEqual(['backcountry']);
+    expect(bc.runs['2026-12-17'].on.result).toBe('ok');
   });
 });

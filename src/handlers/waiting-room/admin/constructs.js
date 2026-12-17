@@ -35,7 +35,7 @@ class AdminWaitingRoomConstruct extends LambdaConstruct {
 
     const {
       waitingRoomTableName, waitingRoomTableArn, viewerFunctionName, frontDoorViewerFunctionName,
-      releaseLambdaArn, wsManagementEndpoint, webSocketApiId, alarmTopic,
+      backcountryViewerFunctionName, releaseLambdaArn, wsManagementEndpoint, webSocketApiId, alarmTopic,
     } = props;
 
     const handlerDir = path.join(__dirname);
@@ -100,11 +100,12 @@ class AdminWaitingRoomConstruct extends LambdaConstruct {
       // Front door /dayuse* fn — carries the SPA fallback, so the toggle publishes
       // gate+fallback / fallback-only code to it (empty = no front door in this env).
       FRONT_DOOR_VIEWER_FUNCTION_NAME: frontDoorViewerFunctionName || '',
-      FRONT_DOOR_TENANT_PREFIX: '/dayuse',
+      // Front door /backcountry* fn, backcountry's own Mode 2 gate (empty = backcountry Mode 2 answers 503).
+      BACKCOUNTRY_VIEWER_FUNCTION_NAME: backcountryViewerFunctionName || '',
     };
     const grantMode2Switch = (fn) => {
       grantWsManageConnections(fn);
-      if (viewerFunctionName || frontDoorViewerFunctionName) {
+      if (viewerFunctionName || frontDoorViewerFunctionName || backcountryViewerFunctionName) {
         fn.addToRolePolicy(new iam.PolicyStatement({
           actions: [
             'cloudfront:GetFunction',

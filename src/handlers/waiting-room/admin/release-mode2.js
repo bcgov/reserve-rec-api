@@ -3,6 +3,7 @@
 const { Exception, logger, sendResponse, checkAuthContext } = require('/opt/base');
 const { LambdaClient, InvokeCommand } = require('@aws-sdk/client-lambda');
 const { getActiveMode2QueueId } = require('../utils/dynamodb');
+const { parseOffering } = require('../utils/offerings');
 
 let _lambdaClient;
 function getLambdaClient() {
@@ -23,7 +24,8 @@ exports.handler = async (event) => {
       throw new Exception('RELEASE_LAMBDA_ARN not configured', { code: 503 });
     }
 
-    const queueId = await getActiveMode2QueueId();
+    const offering = parseOffering(JSON.parse(event?.body || '{}').offering);
+    const queueId = await getActiveMode2QueueId(offering);
     if (!queueId) {
       throw new Exception('Mode 2 is not active', { code: 409 });
     }

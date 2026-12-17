@@ -205,7 +205,7 @@ describe('create-queues handler', () => {
     });
 
     it('refuses a facility queue that opens during a scheduled Mode 2 run', async () => {
-      // 06:50 to 07:31 UTC-7: on at 06:50, first release 07:01, on for 30 minutes after.
+      // 06:50 to 07:31 Pacific: on at 06:50, first release 07:01, on for 30 minutes after.
       db.listMode2Schedules.mockResolvedValueOnce([
         { kind: 'daily', enabled: true, startDate: '2025-06-01', onAt: '06:50', firstReleaseAt: '07:01', stayOnMinutes: 30 },
       ]);
@@ -222,10 +222,18 @@ describe('create-queues handler', () => {
     });
 
     it("creates another offering's queue", async () => {
-      db.getActiveMode2Meta.mockResolvedValueOnce(mode2Meta);
+      db.getActiveMode2Meta.mockImplementationOnce(async off => (off === 'dayuse' ? mode2Meta : null));
       db.createQueueMeta.mockResolvedValue({});
       const res = JSON.parse((await handler({ body: JSON.stringify({ ...body, activityType: 'backcountryCamp' }) })).body);
       expect(res.data.created).toHaveLength(2);
+      expect(db.listMode2Schedules).toHaveBeenCalledWith('backcountry');
+    });
+
+    it("refuses a backcountry queue during backcountry's own Mode 2", async () => {
+      db.getActiveMode2Meta.mockImplementationOnce(async off => (off === 'backcountry' ? { ...mode2Meta, facilityKey: 'MODE2#backcountry#1' } : null));
+      db.createQueueMeta.mockResolvedValue({});
+      const res = JSON.parse((await handler({ body: JSON.stringify({ ...body, activityType: 'backcountryCamp' }) })).body);
+      expect(res.data.created.map(c => c.startDate)).toEqual(['2025-06-16']);
     });
   });
 
@@ -941,6 +949,87 @@ describe('toggle-mode2 handler', () => {
     mockCFSend.mockRejectedValue(new Error('CF error'));
     const res = await handler({ body: JSON.stringify({ active: true }) });
     expect(res.statusCode).toBe(500);
+  });
+
+  describe('per offering', () => {
+    const DAYUSE_QUEUE = 'QUEUE#MODE2#global#1#2026-03-05';
+    const BC_QUEUE = 'QUEUE#MODE2#backcountry#1#2026-03-05';
+    const updatedNames = () => mockCFSend.mock.calls.map(([cmd]) => cmd).filter(cmd => cmd.__cmd === 'Update').map(cmd => cmd.Name);
+
+    beforeEach(() => {
+      process.env.FRONT_DOOR_VIEWER_FUNCTION_NAME = 'FrontDoorViewerFn-fd';
+      process.env.BACKCOUNTRY_VIEWER_FUNCTION_NAME = 'BackcountryViewerFn-bc';
+      db.scanQueuesByStatus.mockResolvedValue([
+        { pk: DAYUSE_QUEUE, queueStatus: 'releasing' },
+        { pk: BC_QUEUE, queueStatus: 'releasing' },
+      ]);
+    });
+    afterEach(() => {
+      delete process.env.FRONT_DOOR_VIEWER_FUNCTION_NAME;
+      delete process.env.BACKCOUNTRY_VIEWER_FUNCTION_NAME;
+    });
+
+    it("turns backcountry on with its own queue, pointer and function, leaving day use's alone", async () => {
+      const res = await handler({ body: JSON.stringify({ active: true, offering: 'backcountry' }) });
+      expect(res.statusCode).toBe(200);
+      const { queueId, offering } = JSON.parse(res.body).data;
+      expect(offering).toBe('backcountry');
+      expect(queueId).toMatch(/^QUEUE#MODE2#backcountry#1#/);
+      expect(db.getActiveMode2QueueId).toHaveBeenCalledWith('backcountry');
+      expect(db.putQueueMeta.mock.calls[0][0]).toMatchObject({ pk: queueId, facilityKey: 'MODE2#backcountry#1' });
+      expect(db.setActiveMode2QueueId).toHaveBeenCalledWith(queueId);
+      expect(updatedNames()).toEqual(['BackcountryViewerFn-bc']);
+    });
+
+    it("turns backcountry off, closing only its queues, pointer and function", async () => {
+      const res = await handler({ body: JSON.stringify({ active: false, offering: 'backcountry' }) });
+      expect(res.statusCode).toBe(200);
+      expect(db.updateQueueMetaStatus.mock.calls).toEqual([[BC_QUEUE, 'closed']]);
+      expect(db.queryQueueEntries.mock.calls.map(([pk]) => pk)).toEqual([BC_QUEUE]);
+      expect(db.clearActiveMode2QueueId).toHaveBeenCalledWith('backcountry');
+      expect(updatedNames()).toEqual(['BackcountryViewerFn-bc']);
+    });
+
+    it("turns day use off without an offering, leaving backcountry's queue, pointer and function", async () => {
+      const res = await handler({ body: JSON.stringify({ active: false }) });
+      expect(res.statusCode).toBe(200);
+      expect(db.updateQueueMetaStatus.mock.calls).toEqual([[DAYUSE_QUEUE, 'closed']]);
+      expect(db.getActiveMode2QueueId).toHaveBeenCalledWith('dayuse');
+      expect(db.clearActiveMode2QueueId).toHaveBeenCalledWith('dayuse');
+      expect(updatedNames()).toEqual(['WaitingRoomViewerFn-wr', 'FrontDoorViewerFn-fd']);
+    });
+
+    it("publishes a backcountry gate that only backcountry's cookie passes", async () => {
+      await handler({ body: JSON.stringify({ active: true, offering: 'backcountry' }) });
+      const code = Buffer.from(mockCFSend.mock.calls.map(([cmd]) => cmd).find(cmd => cmd.__cmd === 'Update').FunctionCode).toString();
+      const gate = new Function(`${code}\nreturn handler;`)();
+      const viewerEvent = (uri, cookies = {}) => ({ request: { uri, querystring: {}, cookies } });
+
+      expect((await gate(viewerEvent('/backcountry/cart', { 'bcparks-admission': { value: 'day-use-token' } }))).headers.location.value)
+        .toBe('/backcountry/waitingroom.html?returnUrl=%2Fbackcountry%2Fcart');
+      expect(await gate(viewerEvent('/backcountry/cart', { 'bcparks-admission-backcountry': { value: 'token' } })))
+        .toMatchObject({ uri: '/backcountry/index.html' });
+      for (const path of ['checkout', 'reservation-flow', 'cart', 'facility', 'booking-confirmation', 'payment-retry']) {
+        expect((await gate(viewerEvent(`/backcountry/${path}`))).statusCode).toBe(302);
+      }
+      expect(await gate(viewerEvent('/backcountry/search'))).toMatchObject({ uri: '/backcountry/index.html' });
+    });
+
+    it('answers 503 for backcountry when its function is not configured, writing nothing', async () => {
+      delete process.env.BACKCOUNTRY_VIEWER_FUNCTION_NAME;
+      const res = await handler({ body: JSON.stringify({ active: true, offering: 'backcountry' }) });
+      expect(res.statusCode).toBe(503);
+      expect(db.putQueueMeta).not.toHaveBeenCalled();
+      expect(mockCFSend).not.toHaveBeenCalled();
+    });
+
+    it('refuses an unknown offering with 400, writing nothing', async () => {
+      const res = await handler({ body: JSON.stringify({ active: true, offering: 'Backcountry' }) });
+      expect(res.statusCode).toBe(400);
+      expect(JSON.parse(res.body).message).toBe('offering must be one of dayuse, backcountry');
+      expect(db.putQueueMeta).not.toHaveBeenCalled();
+      expect(mockCFSend).not.toHaveBeenCalled();
+    });
   });
 });
 

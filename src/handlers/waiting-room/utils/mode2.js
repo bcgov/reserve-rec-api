@@ -19,6 +19,7 @@ const {
   clearActiveMode2QueueId,
 } = require('./dynamodb');
 const { localDate } = require('./local-time');
+const { DAYUSE, OFFERING_IDS, mode2QueuePrefix } = require('./offerings');
 
 const REGION = 'us-east-1'; // CloudFront is a global service, API endpoint is us-east-1
 
@@ -34,10 +35,11 @@ function getCFClient() {
   return _cfClient;
 }
 
-// Gates booking paths for users without a bcparks-admission cookie. The front door ('/dayuse') fn
-// is its behavior's only viewer-request fn, so it always carries the SPA deep-link fallback too.
-function buildViewerFnCode(active, prefix) {
+// Gates booking paths for users without the offering's admission cookie. A front door fn ('/dayuse',
+// '/backcountry') is its behavior's only viewer-request fn, so it always carries the SPA deep-link fallback too.
+function buildViewerFnCode(active, prefix, cookieName) {
   const p = prefix || '';
+  const c = `cookies['${cookieName}']`;
   const lines = [
     'async function handler(event) {',
     '  var request = event.request;',
@@ -52,7 +54,7 @@ function buildViewerFnCode(active, prefix) {
       `           || uri === '${p}/booking-confirmation' || uri.startsWith('${p}/booking-confirmation/')`,
       `           || uri === '${p}/payment-retry';`,
       '  var cookies = request.cookies;',
-      "  if (gated && !(cookies['bcparks-admission'] && cookies['bcparks-admission'].value)) {",
+      `  if (gated && !(${c} && ${c}.value)) {`,
       // Redirect (not rewrite) so the browser URL ends in waitingroom.html;
       // waitingroom.js derives its API base from that path.
       `    return { statusCode: 302, statusDescription: 'Found', headers: { location: { value: '${p}/waitingroom.html?returnUrl=' + encodeURIComponent(uri) } } };`,
@@ -71,33 +73,23 @@ function buildViewerFnCode(active, prefix) {
   return lines.join('\n');
 }
 
-// The standalone distribution's fn, plus the front door's where it is deployed.
-function getTargets() {
-  const targets = [];
-  if (process.env.VIEWER_FUNCTION_NAME) {
-    targets.push({ name: process.env.VIEWER_FUNCTION_NAME, prefix: '' });
-  }
-  if (process.env.FRONT_DOOR_VIEWER_FUNCTION_NAME) {
-    targets.push({
-      name: process.env.FRONT_DOOR_VIEWER_FUNCTION_NAME,
-      prefix: process.env.FRONT_DOOR_TENANT_PREFIX || '/dayuse',
-    });
-  }
+// The offering's viewer fns this environment deploys (day use: the standalone distribution's and the front door's).
+function getTargets(offering) {
+  const { viewerFunctions } = OFFERING_IDS[offering];
+  const targets = viewerFunctions
+    .filter(({ env }) => process.env[env])
+    .map(({ env, prefix }) => ({ name: process.env[env], prefix }));
   if (targets.length === 0) {
-    throw new Exception('VIEWER_FUNCTION_NAME not configured — Mode 2 CF Function not deployed', { code: 503 });
+    const envs = viewerFunctions.map(({ env }) => env).join(' or ');
+    throw new Exception(`${envs} not configured — ${offering} Mode 2 CF Function not deployed`, { code: 503 });
   }
   return targets;
 }
 
-// Fixed queue identifiers for Mode 2 (site-wide gating, no specific facility)
-const MODE2_COLLECTION_ID = 'MODE2';
-const MODE2_ACTIVITY_TYPE = 'global';
-const MODE2_ACTIVITY_ID = 1; // Non-zero so join handler validation passes
-
 // Names a new queue only; readers find the active one through the pointer.
 // The local date keeps one queue per local day, so a same-day re-activation resumes it.
-function newMode2QueueId() {
-  return `QUEUE#${MODE2_COLLECTION_ID}#${MODE2_ACTIVITY_TYPE}#${MODE2_ACTIVITY_ID}#${localDate()}`;
+function newMode2QueueId(offering) {
+  return `${mode2QueuePrefix(offering)}${localDate()}`;
 }
 
 /** ISO time `stayOnMinutes` after `baseMs`. */
@@ -144,7 +136,7 @@ function describeError(err) {
   return `${err.name}${status ? ` (HTTP ${status})` : ''}: ${err.message}`;
 }
 
-async function publishViewerFunctions(targets, active, queueId) {
+async function publishViewerFunctions(targets, active, queueId, offering) {
   const client = getCFClient();
   const comment = active ? `ACTIVE:${queueId}` : 'WR Mode 2 viewer-request gate — PASS-THROUGH';
   const published = [];
@@ -155,7 +147,7 @@ async function publishViewerFunctions(targets, active, queueId) {
         Name: target.name,
         IfMatch: targetGet.ETag,
         FunctionConfig: { Comment: comment, Runtime: 'cloudfront-js-2.0' },
-        FunctionCode: Buffer.from(buildViewerFnCode(active, target.prefix)),
+        FunctionCode: Buffer.from(buildViewerFnCode(active, target.prefix, OFFERING_IDS[offering].cookieName)),
       }));
       await client.send(new PublishFunctionCommand({ Name: target.name, IfMatch: updateResult.ETag }));
       published.push(target.name);
@@ -167,14 +159,14 @@ async function publishViewerFunctions(targets, active, queueId) {
   return published;
 }
 
-/** Turns Mode 2 on, or resumes today's queue with new settings; returns { queueId, functionNames, publishedAt }. */
-async function activateMode2({ batchSize, releaseIntervalSeconds, releaseMode, firstReleaseAt, autoOffAt, scheduleId }) {
-  const targets = getTargets();
-  const activeQueueId = await getActiveMode2QueueId();
+/** Turns an offering's Mode 2 on, or resumes today's queue with new settings; returns { queueId, functionNames, publishedAt }. */
+async function activateMode2({ offering = DAYUSE, batchSize, releaseIntervalSeconds, releaseMode, firstReleaseAt, autoOffAt, scheduleId }) {
+  const targets = getTargets(offering);
+  const activeQueueId = await getActiveMode2QueueId(offering);
   const activeMeta = activeQueueId ? await getQueueMeta(activeQueueId) : null;
   // A pointer to a closed queue is left by an off that failed partway; it names no live queue.
   const live = activeMeta && activeMeta.queueStatus !== 'closed';
-  const queueId = live ? activeQueueId : newMode2QueueId();
+  const queueId = live ? activeQueueId : newMode2QueueId(offering);
   const now = Math.floor(Date.now() / 1000);
 
   // Re-activating a same-day queue keeps its counters: entries (and their admitted
@@ -194,17 +186,17 @@ async function activateMode2({ batchSize, releaseIntervalSeconds, releaseMode, f
     lastReleasedAt: previousMeta?.lastReleasedAt ?? 0,
     totalEntries: previousMeta?.totalEntries ?? 0,
     admittedCount: previousMeta?.admittedCount ?? 0,
-    facilityKey: `${MODE2_COLLECTION_ID}#${MODE2_ACTIVITY_TYPE}#${MODE2_ACTIVITY_ID}`,
+    facilityKey: OFFERING_IDS[offering].mode2FacilityKey,
     openingTime: previousMeta?.openingTime ?? new Date().toISOString(), // used by join handler for TTL calc
     createdAt: previousMeta?.createdAt ?? now,
     updatedAt: now,
   });
   await setActiveMode2QueueId(queueId);
-  logger.info(`Mode 2 queue created: ${queueId} (batchSize=${batchSize}, interval=${releaseIntervalSeconds}s, releaseMode=${releaseMode}, autoOffAt=${autoOffAt}${scheduleId ? `, scheduleId=${scheduleId}` : ''})`);
+  logger.info(`${offering} Mode 2 queue created: ${queueId} (batchSize=${batchSize}, interval=${releaseIntervalSeconds}s, releaseMode=${releaseMode}, autoOffAt=${autoOffAt}${scheduleId ? `, scheduleId=${scheduleId}` : ''})`);
 
   // Written before the gate so it never serves without a queue; a CloudFront failure undoes it.
   try {
-    const functionNames = await publishViewerFunctions(targets, true, queueId);
+    const functionNames = await publishViewerFunctions(targets, true, queueId, offering);
     return { queueId, functionNames, publishedAt: now };
   } catch (cfErr) {
     // Undo only what this call changed: a queue that was already live keeps
@@ -219,7 +211,7 @@ async function activateMode2({ batchSize, releaseIntervalSeconds, releaseMode, f
       );
       // Point back at the earlier queue, if any, so an unfinished off is still retried.
       const restorePointer = live ? Promise.resolve()
-        : activeQueueId ? setActiveMode2QueueId(activeQueueId) : clearActiveMode2QueueId();
+        : activeQueueId ? setActiveMode2QueueId(activeQueueId) : clearActiveMode2QueueId(offering);
       await restorePointer.catch(e =>
         logger.error('mode2: failed to restore the Mode 2 pointer after CF error:', e.message)
       );
@@ -228,17 +220,18 @@ async function activateMode2({ batchSize, releaseIntervalSeconds, releaseMode, f
   }
 }
 
-/** Turns Mode 2 off: closes every releasing Mode 2 queue, tells waiting users, publishes the pass-through. */
-async function deactivateMode2() {
-  const targets = getTargets();
-  const activeQueueId = await getActiveMode2QueueId();
+/** Turns an offering's Mode 2 off: closes its releasing Mode 2 queues, tells waiting users, publishes the pass-through. */
+async function deactivateMode2(offering = DAYUSE) {
+  const targets = getTargets(offering);
+  const activeQueueId = await getActiveMode2QueueId(offering);
   const now = Math.floor(Date.now() / 1000);
 
-  // Every releasing Mode 2 queue (one orphaned by an earlier failed toggle too), plus the
-  // pointer's even when closed, so a retry after a partial failure still tells its users.
+  // Every releasing Mode 2 queue of this offering (one orphaned by an earlier failed toggle too), plus
+  // the pointer's even when closed, so a retry after a partial failure still tells its users.
   const releasingQueues = await scanQueuesByStatus('releasing');
+  const prefix = mode2QueuePrefix(offering);
   const mode2QueueIds = [...new Set([
-    ...releasingQueues.map(q => q.pk).filter(pk => pk && pk.startsWith('QUEUE#MODE2')),
+    ...releasingQueues.map(q => q.pk).filter(pk => pk && pk.startsWith(prefix)),
     ...(activeQueueId ? [activeQueueId] : []),
   ])];
   await Promise.all(mode2QueueIds.map(pk => updateQueueMetaStatus(pk, 'closed')));
@@ -277,11 +270,11 @@ async function deactivateMode2() {
     }
   }
 
-  const functionNames = await publishViewerFunctions(targets, false, activeQueueId);
+  const functionNames = await publishViewerFunctions(targets, false, activeQueueId, offering);
 
   // Cleared last, so a failure before here leaves the pointer for the scheduler to retry the off.
-  await clearActiveMode2QueueId();
-  logger.info(`Mode 2 deactivated: closed ${mode2QueueIds.length} queue(s), released ${releasedCount} waiting user(s)`);
+  await clearActiveMode2QueueId(offering);
+  logger.info(`${offering} Mode 2 deactivated: closed ${mode2QueueIds.length} queue(s), released ${releasedCount} waiting user(s)`);
   return { queueId: activeQueueId, functionNames, publishedAt: now };
 }
 

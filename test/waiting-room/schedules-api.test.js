@@ -24,10 +24,11 @@ const SUPERADMIN = { superadmin: 'superadmin' };
 let store;
 let todayRun;
 
-const call = (httpMethod, { body, scheduleId, permissions = SUPERADMIN } = {}) => handler({
+const call = (httpMethod, { body, scheduleId, query, permissions = SUPERADMIN } = {}) => handler({
   httpMethod,
   requestContext: { authorizer: { principalId: 'admin-sub', permissions: JSON.stringify(permissions) } },
   ...(scheduleId && { pathParameters: { scheduleId } }),
+  ...(query && { queryStringParameters: query }),
   ...(body && { body: JSON.stringify(body) }),
 }).then(res => ({ status: res.statusCode, ...JSON.parse(res.body) }));
 
@@ -42,7 +43,7 @@ beforeEach(() => {
   jest.spyOn(Date, 'now').mockReturnValue(NOW);
   store = {};
   todayRun = null;
-  db.listMode2Schedules.mockImplementation(async () => Object.values(store));
+  db.listMode2Schedules.mockImplementation(async off => Object.values(store).filter(s => (s.offering ?? 'dayuse') === off));
   db.getMode2Schedule.mockImplementation(async id => store[id] ?? null);
   db.putMode2Schedule.mockImplementation(async (s, expected) => {
     if (expected ? store[s.scheduleId]?.updatedAt !== expected : store[s.scheduleId]) return false;
@@ -164,7 +165,7 @@ describe('GET', () => {
     const res = await call('GET');
 
     expect(res.status).toBe(200);
-    expect(db.listMode2Runs).toHaveBeenCalledWith('2026-12-14');
+    expect(db.listMode2Runs).toHaveBeenCalledWith('2026-12-14', 'dayuse');
     const [dailyOut, pausedOnce] = res.data.schedules;
     // Today's 06:55 has passed and the 17th is skipped.
     expect(dailyOut).toMatchObject({ nextOnAt: '2026-12-18T13:55:00.000Z', nextOffAt: '2026-12-18T15:01:00.000Z' });
@@ -172,6 +173,51 @@ describe('GET', () => {
     expect(res.data.runs).toEqual([
       { date: '2026-12-16', scheduleId: 's', queueId: 'q', on: { result: 'ok', message: 'Turned on', at: 'x' }, off: null },
     ]);
+  });
+});
+
+describe('per offering', () => {
+  const backcountryDaily = { ...daily, offering: 'backcountry' };
+
+  it('checks overlap within one offering only', async () => {
+    expect((await call('POST', { body: daily })).status).toBe(201);
+    const res = await call('POST', { body: backcountryDaily });
+    expect(res.status).toBe(201);
+    expect(res.data.schedule.offering).toBe('backcountry');
+    expect((await call('POST', { body: backcountryDaily })).message).toBe('A daily schedule already covers some of these dates');
+  });
+
+  it("lists only the asked offering's schedules and runs; none asked is day use", async () => {
+    await call('POST', { body: daily });
+    await call('POST', { body: backcountryDaily });
+
+    const backcountry = await call('GET', { query: { offering: 'backcountry' } });
+    expect(backcountry.data.schedules.map(s => s.offering)).toEqual(['backcountry']);
+    expect(db.listMode2Runs).toHaveBeenLastCalledWith('2026-12-14', 'backcountry');
+
+    const dayUse = await call('GET');
+    expect(dayUse.data.schedules.map(s => s.offering)).toEqual(['dayuse']);
+  });
+
+  it("checks today's run of the schedule's own offering", async () => {
+    await call('POST', { body: { ...once, offering: 'backcountry' } });
+    expect(db.getMode2Run).toHaveBeenCalledWith('2026-12-16', 'backcountry');
+  });
+
+  it('keeps the offering a schedule was created for when it is edited', async () => {
+    const saved = (await call('POST', { body: backcountryDaily })).data.schedule;
+    const res = await call('PUT', { scheduleId: saved.scheduleId, body: { ...daily, enabled: false, updatedAt: saved.updatedAt } });
+    expect(res.data.schedule.offering).toBe('backcountry');
+  });
+
+  it.each([
+    ['POST', { body: { ...daily, offering: 'nope' } }],
+    ['GET', { query: { offering: 'nope' } }],
+  ])('%s refuses an unknown offering with 400', async (method, opts) => {
+    const res = await call(method, opts);
+    expect(res.status).toBe(400);
+    expect(res.message).toBe('offering must be one of dayuse, backcountry');
+    expect(db.putMode2Schedule).not.toHaveBeenCalled();
   });
 });
 

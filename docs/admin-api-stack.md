@@ -138,3 +138,5 @@ Key config values (with defaults):
 ## Waiting room Mode 2 schedules
 
 Superadmins manage Mode 2 schedules on the admin waiting room page (`/waiting-room/mode2/schedules`); pause one there, or edit it to skip a date. `WrMode2Scheduler` runs every minute, turns Mode 2 on at a schedule's on time and turns any Mode 2 run off at its `autoOffAt`: at most 3 hours after its first release, or after it was turned on with no first release, however it was turned on. Failed runs, crashes and missed runs alarm to the ops alert topic.
+
+Each offering (day use, backcountry) has its own Mode 2: toggle, release and schedules take `offering` (missing means day use), and the scheduler handles each offering in turn. Turning one offering off leaves the other running. Backcountry's CloudFront gate is the front door's `/backcountry` function, found through `backcountryViewerFnNameSSMPath` in the core stack config; with that unset, turning backcountry Mode 2 on returns 503.

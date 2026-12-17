@@ -1,6 +1,33 @@
 'use strict';
 
-const { admissionSatisfies } = require('../../src/handlers/waiting-room/utils/offerings');
+const {
+  OFFERINGS, OFFERING_IDS, admissionSatisfies, facilityScope, parseOffering, queueOffering,
+} = require('../../src/handlers/waiting-room/utils/offerings');
+
+describe('offering ids', () => {
+  it('has ids for exactly the offerings there are', () => {
+    expect(Object.keys(OFFERING_IDS)).toEqual(OFFERINGS);
+  });
+
+  it('reads each Mode 2 facility key exactly, and a look-alike as Mode 1', () => {
+    expect(facilityScope('MODE2#global#1')).toEqual({ off: 'dayuse', m: 2 });
+    expect(facilityScope('MODE2#backcountry#1')).toEqual({ off: 'backcountry', m: 2 });
+    expect(facilityScope('MODE2#backcountry#2')).toEqual({ off: 'dayuse', m: 1 });
+  });
+
+  it("reads a queue id's offering", () => {
+    expect(queueOffering('QUEUE#MODE2#backcountry#1#2026-07-01')).toBe('backcountry');
+    expect(queueOffering('QUEUE#park#backcountryCamp#1#2026-07-01')).toBe('backcountry');
+    expect(queueOffering('QUEUE#MODE2#global#1#2026-07-01')).toBe('dayuse');
+    expect(queueOffering(undefined)).toBe('dayuse');
+  });
+
+  it('takes a missing offering as day use and refuses one not offered', () => {
+    expect(parseOffering(undefined)).toBe('dayuse');
+    expect(parseOffering('backcountry')).toBe('backcountry');
+    expect(() => parseOffering('backcountryCamp')).toThrow(expect.objectContaining({ code: 400 }));
+  });
+});
 
 const dayUseBooking = { activityType: 'dayuse', facilityKey: 'park#dayuse#1', startDate: '2026-07-01' };
 const backcountryBooking = { activityType: 'backcountryCamp', facilityKey: 'park#backcountryCamp#1', startDate: '2026-07-01' };
@@ -17,6 +44,14 @@ describe('admissionSatisfies', () => {
 
   it('refuses a day-use Mode 2 token for a backcountry booking', () => {
     expect(admissionSatisfies(mode2Token, { ...backcountryBooking, mode1Open: false }).code).toBe('OFFERING_MISMATCH');
+  });
+
+  it('refuses a backcountry Mode 2 token for a day-use booking, and accepts it for backcountry', () => {
+    const backcountryMode2 = { fk: 'MODE2#backcountry#1', dk: '', off: 'backcountry', m: 2 };
+    const legacyShaped = { fk: 'MODE2#backcountry#1', dk: '' };
+    expect(admissionSatisfies(backcountryMode2, { ...dayUseBooking, mode1Open: false }).code).toBe('OFFERING_MISMATCH');
+    expect(admissionSatisfies(legacyShaped, { ...dayUseBooking, mode1Open: false }).code).toBe('OFFERING_MISMATCH');
+    expect(admissionSatisfies(backcountryMode2, { ...backcountryBooking, mode1Open: false }).ok).toBe(true);
   });
 
   it('counts an activityType no offering lists as day use', () => {

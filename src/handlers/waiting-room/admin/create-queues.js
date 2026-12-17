@@ -2,7 +2,7 @@
 
 const { Exception, logger, sendResponse, checkAuthContext } = require('/opt/base');
 const { buildQueueId, createQueueMeta, getQueueMeta, putQueueMeta, getActiveMode2Meta, listMode2Schedules } = require('../utils/dynamodb');
-const { DAYUSE, MODE2_COLLECTION_ID, offeringFor, mode2Offering } = require('../utils/offerings');
+const { MODE2_COLLECTION_ID, offeringFor } = require('../utils/offerings');
 const { autoOffMs } = require('../utils/mode2');
 const { scheduleForDate, runTimes } = require('../utils/mode2-schedule');
 const { localDate, localDateTime } = require('../utils/local-time');
@@ -27,7 +27,7 @@ exports.handler = async (event) => {
     if (!collectionId || !activityType || !activityId) {
       throw new Exception('Missing required fields: collectionId, activityType, activityId', { code: 400 });
     }
-    // Mode 2 owns the QUEUE#MODE2 prefix: turning it off closes every queue under it.
+    // Mode 2 owns the QUEUE#MODE2 prefix: release and turning Mode 2 off treat every queue under it as Mode 2.
     if (String(collectionId).startsWith(MODE2_COLLECTION_ID)) {
       throw new Exception(`collectionId must not start with ${MODE2_COLLECTION_ID}; it is reserved for Mode 2`, { code: 400 });
     }
@@ -37,10 +37,9 @@ exports.handler = async (event) => {
 
     // Mode 1 and Mode 2 don't run together: no facility queue opens while its offering's Mode 2 is on or scheduled.
     const offering = offeringFor(activityType);
-    const mode2Meta = await getActiveMode2Meta();
-    const mode2OffMs = mode2Meta && mode2Offering(mode2Meta) === offering ? autoOffMs(mode2Meta) : null;
-    // Schedules are day use's until Mode 2 is keyed by offering.
-    const schedules = offering === DAYUSE ? await listMode2Schedules() : [];
+    const mode2Meta = await getActiveMode2Meta(offering);
+    const mode2OffMs = mode2Meta ? autoOffMs(mode2Meta) : null;
+    const schedules = await listMode2Schedules(offering);
     const mode2Overlap = (openingTimeMs) => {
       if (mode2OffMs && openingTimeMs < mode2OffMs) return `Mode 2 is on until ${localDateTime(mode2OffMs)}`;
       const date = localDate(openingTimeMs);

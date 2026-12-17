@@ -10,27 +10,33 @@ jest.mock('aws-cdk-lib/aws-lambda-nodejs', () => require('../helpers/cdkConstruc
 const { AdminWaitingRoomConstruct } = require('../../src/handlers/waiting-room/admin/constructs');
 const { testStack, appScopeStub } = require('../helpers/cdkConstruct');
 
+function build(viewerProps) {
+  const stack = testStack();
+  stack.appScope = appScopeStub(stack);
+  const authFn = new lambda.Function(stack, 'AuthFn', { runtime: lambda.Runtime.NODEJS_22_X, handler: 'index.handler', code: lambda.Code.fromInline('x') });
+  const construct = new AdminWaitingRoomConstruct(stack, 'WaitingRoomAdmin', {
+    api: new apigw.RestApi(stack, 'Api'),
+    authorizer: new apigw.RequestAuthorizer(stack, 'Authorizer', { handler: authFn, identitySources: [apigw.IdentitySource.header('Authorization')] }),
+    layers: [lambda.LayerVersion.fromLayerVersionArn(stack, 'Base', 'arn:aws:lambda:ca-central-1:111111111111:layer:base:1')],
+    environment: {},
+    waitingRoomTableName: 'WrTable',
+    waitingRoomTableArn: 'arn:aws:dynamodb:ca-central-1:111111111111:table/WrTable',
+    ...viewerProps,
+    webSocketApiId: 'ws123',
+    alarmTopic: sns.Topic.fromTopicArn(stack, 'Ops', 'arn:aws:sns:ca-central-1:111111111111:ops'),
+  });
+  return { stack, construct, template: Template.fromStack(stack) };
+}
+
 describe('WrMode2Scheduler', () => {
   let template;
   let schedulerId;
 
   beforeAll(() => {
-    const stack = testStack();
-    stack.appScope = appScopeStub(stack);
-    const authFn = new lambda.Function(stack, 'AuthFn', { runtime: lambda.Runtime.NODEJS_22_X, handler: 'index.handler', code: lambda.Code.fromInline('x') });
-    const construct = new AdminWaitingRoomConstruct(stack, 'WaitingRoomAdmin', {
-      api: new apigw.RestApi(stack, 'Api'),
-      authorizer: new apigw.RequestAuthorizer(stack, 'Authorizer', { handler: authFn, identitySources: [apigw.IdentitySource.header('Authorization')] }),
-      layers: [lambda.LayerVersion.fromLayerVersionArn(stack, 'Base', 'arn:aws:lambda:ca-central-1:111111111111:layer:base:1')],
-      environment: {},
-      waitingRoomTableName: 'WrTable',
-      waitingRoomTableArn: 'arn:aws:dynamodb:ca-central-1:111111111111:table/WrTable',
-      viewerFunctionName: 'viewer',
-      webSocketApiId: 'ws123',
-      alarmTopic: sns.Topic.fromTopicArn(stack, 'Ops', 'arn:aws:sns:ca-central-1:111111111111:ops'),
-    });
+    let stack;
+    let construct;
+    ({ stack, construct, template } = build({ viewerFunctionName: 'viewer' }));
     schedulerId = stack.getLogicalId(construct.mode2SchedulerFunction.node.defaultChild);
-    template = Template.fromStack(stack);
   });
 
   it('runs every minute, one at a time, with time to push to a long queue', () => {
@@ -56,5 +62,21 @@ describe('WrMode2Scheduler', () => {
       Threshold: 1,
       AlarmActions: ['arn:aws:sns:ca-central-1:111111111111:ops'],
     });
+  });
+});
+
+describe('backcountry Mode 2 switch', () => {
+  it('gives the toggle and the scheduler the backcountry function and the CloudFront grant, with no day-use function', () => {
+    const { stack, construct, template } = build({ backcountryViewerFunctionName: 'bc-viewer' });
+    for (const [name, fn] of [['WrAdminToggleMode2', construct.toggleMode2Function], ['WrMode2Scheduler', construct.mode2SchedulerFunction]]) {
+      template.hasResourceProperties('AWS::Lambda::Function', {
+        FunctionName: `TestStack-${name}`,
+        Environment: { Variables: Match.objectLike({ BACKCOUNTRY_VIEWER_FUNCTION_NAME: 'bc-viewer', VIEWER_FUNCTION_NAME: '' }) },
+      });
+      template.hasResourceProperties('AWS::IAM::Policy', {
+        Roles: [{ Ref: stack.getLogicalId(fn.role.node.defaultChild) }],
+        PolicyDocument: { Statement: Match.arrayWith([Match.objectLike({ Action: Match.arrayWith(['cloudfront:PublishFunction']) })]) },
+      });
+    }
   });
 });

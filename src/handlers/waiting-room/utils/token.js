@@ -1,7 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
-const { facilityScope } = require('./offerings');
+const { DAYUSE, OFFERING_IDS, facilityScope } = require('./offerings');
 
 /**
  * Generates an HMAC-SHA256 admission token.
@@ -46,7 +46,7 @@ function issueAdmission(sub, facilityKey, dateKey, secretKey, ttlMinutes, notAft
   // Also false for NaN, so a missing notAfter refuses rather than issuing uncapped.
   if (!(exp > now)) return null;
   const token = signToken(sub, facilityKey, dateKey, secretKey, now, exp);
-  return { token, exp, cookie: admissionCookie(token, exp - now) };
+  return { token, exp, cookie: admissionCookie(token, exp - now, facilityScope(facilityKey).off) };
 }
 
 /**
@@ -94,32 +94,34 @@ function validateToken(tokenStr, secretKey) {
 }
 
 /**
- * Parses the bcparks-admission cookie from a cookie header string.
+ * Parses an offering's admission cookie from a cookie header string.
  *
  * @param {string} cookieHeader - Cookie header value
+ * @param {string} offering - Whose cookie to read
  * @returns {string|null} Token string or null
  */
-function parseAdmissionCookie(cookieHeader) {
+function parseAdmissionCookie(cookieHeader, offering = DAYUSE) {
   if (!cookieHeader) return null;
+  const cookieName = OFFERING_IDS[offering].cookieName;
   const cookies = cookieHeader.split(';').map(c => c.trim());
   for (const cookie of cookies) {
     const [name, ...rest] = cookie.split('=');
-    if (name.trim() === 'bcparks-admission') {
+    if (name.trim() === cookieName) {
       return rest.join('=').trim();
     }
   }
   return null;
 }
 
-function admissionCookie(token, maxAgeSeconds) {
-  return `bcparks-admission=${token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${maxAgeSeconds}`;
+function admissionCookie(token, maxAgeSeconds, offering) {
+  return `${OFFERING_IDS[offering].cookieName}=${token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${maxAgeSeconds}`;
 }
 
 /**
- * Builds a Set-Cookie header that clears the admission cookie.
+ * Builds a Set-Cookie header that clears an offering's admission cookie.
  */
-function clearAdmissionCookieHeader() {
-  return admissionCookie('', 0);
+function clearAdmissionCookieHeader(offering = DAYUSE) {
+  return admissionCookie('', 0, offering);
 }
 
 module.exports = {

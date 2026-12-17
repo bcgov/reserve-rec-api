@@ -103,10 +103,15 @@ exports.handler = async (event, context) => {
       throw new Exception('Missing required fields: collectionId, activityType, activityId, startDate', { code: 400 });
     }
 
-    // Mode 2 joins the queue the pointer names; the client's date is ignored.
-    const queueId = isMode2
-      ? await getActiveMode2QueueId()
-      : buildQueueId(collectionId, activityType, activityId, startDate);
+    // Mode 2 joins the queue its offering's pointer names (MODE2#global#1 is day use's); the client's date is ignored.
+    let queueId;
+    if (isMode2) {
+      const mode2 = facilityScope(`${collectionId}#${activityType}#${activityId}`);
+      if (mode2.m !== 2) throw new Exception(`No Mode 2 waiting room for ${activityType}`, { code: 400 });
+      queueId = await getActiveMode2QueueId(mode2.off);
+    } else {
+      queueId = buildQueueId(collectionId, activityType, activityId, startDate);
+    }
 
     // Verify the queue exists
     const queueMeta = queueId && await getQueueMeta(queueId);

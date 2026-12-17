@@ -269,6 +269,24 @@ describe('WaitingRoom JOIN handler', () => {
         pk: pointedQueueId, facilityKey: 'MODE2#global#1', dateKey: '2026-03-05',
       }));
       expect(db.incrementQueueTotalEntries).toHaveBeenCalledWith(pointedQueueId);
+      expect(db.getActiveMode2QueueId).toHaveBeenCalledWith('dayuse');
+    });
+
+    it("joins backcountry's queue through backcountry's pointer", async () => {
+      const bcQueueId = 'QUEUE#MODE2#backcountry#1#2026-03-05';
+      db.getActiveMode2QueueId.mockImplementation(async off => (off === 'backcountry' ? bcQueueId : pointedQueueId));
+      db.getQueueMeta.mockResolvedValue({ ...mode2Meta, pk: bcQueueId, facilityKey: 'MODE2#backcountry#1' });
+
+      const result = await handler(makeEvent({ ...mode2Body, activityType: 'backcountry' }), {});
+
+      expect(result.data.queueId).toBe(bcQueueId);
+      expect(db.putQueueEntry).toHaveBeenCalledWith(expect.objectContaining({ pk: bcQueueId, facilityKey: 'MODE2#backcountry#1' }));
+    });
+
+    it('refuses a Mode 2 join for an activityType with no Mode 2', async () => {
+      const result = await handler(makeEvent({ ...mode2Body, activityType: 'dayuse' }), {});
+      expect(result.status).toBe(400);
+      expect(db.getActiveMode2QueueId).not.toHaveBeenCalled();
     });
 
     it('returns 404 when Mode 2 is not active', async () => {
