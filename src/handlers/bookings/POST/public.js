@@ -6,7 +6,7 @@ const { batchTransactData, isTransactionConflict } = require("/opt/dynamodb");
 const { parseAdmissionCookie, validateToken } = require('../../waiting-room/utils/token');
 const { getHmacSigningKey } = require('../../waiting-room/utils/secrets');
 const { getQueueMeta, buildQueueId, getActiveMode2Meta } = require('../../waiting-room/utils/dynamodb');
-const { offeringFor, mode2Offering, admissionSatisfies } = require('../../waiting-room/utils/offerings');
+const { offeringFor, admissionSatisfies } = require('../../waiting-room/utils/offerings');
 const { GENERIC_FAILURE_MESSAGE, refused } = require('../refusals');
 
 const ADMISSION_REFUSALS = {
@@ -90,15 +90,14 @@ exports.handler = async (event, context) => {
       let mode1Open = false;
       let mode2On = false;
       const facilityKey = `${collectionId}#${activityType}#${activityId}`;
+      const offering = offeringFor(activityType);
       const queueId = buildQueueId(collectionId, activityType, activityId, startDate);
 
       try {
         const queueMeta = await getQueueMeta(queueId);
         mode1Open = !!(queueMeta && queueMeta.queueStatus !== 'closed');
         if (!mode1Open) {
-          // Mode 2 holds only bookings of its own offering.
-          const mode2Meta = await getActiveMode2Meta();
-          mode2On = !!mode2Meta && mode2Offering(mode2Meta) === offeringFor(activityType);
+          mode2On = !!(await getActiveMode2Meta(offering));
         }
       } catch (err) {
         // Fail closed: a throttled read under load must not skip admission.
@@ -108,7 +107,7 @@ exports.handler = async (event, context) => {
 
       if (mode1Open || mode2On) {
         const cookieHeader = event.headers?.cookie || event.headers?.Cookie || '';
-        const admissionToken = parseAdmissionCookie(cookieHeader);
+        const admissionToken = parseAdmissionCookie(cookieHeader, offering);
 
         if (!admissionToken) {
           throw refused('waiting_room', 'Waiting room required for this booking', 403, { waitingRoom: true, queueId });
