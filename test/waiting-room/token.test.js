@@ -90,6 +90,13 @@ describe('token utilities', () => {
       expect(parseAdmissionCookie(header)).toBe('payload.sig');
     });
 
+    it("reads only the asked offering's cookie", () => {
+      const header = 'bcparks-admission=day.sig; bcparks-admission-backcountry=bc.sig';
+      expect(parseAdmissionCookie(header)).toBe('day.sig');
+      expect(parseAdmissionCookie(header, 'backcountry')).toBe('bc.sig');
+      expect(parseAdmissionCookie('bcparks-admission=day.sig', 'backcountry')).toBeNull();
+    });
+
     it('returns null when cookie is absent', () => {
       expect(parseAdmissionCookie('session=abc; other=xyz')).toBeNull();
     });
@@ -105,6 +112,15 @@ describe('token utilities', () => {
       const now = Math.floor(Date.now() / 1000);
       const { token, cookie } = issueAdmission('user-123', 'fk', 'dk', SECRET, 15, now + 3600);
       expect(cookie).toBe(`bcparks-admission=${token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=900`);
+    });
+
+    it("names the cookie after the facility key's offering", () => {
+      const now = Math.floor(Date.now() / 1000);
+      for (const fk of ['MODE2#backcountry#1', 'park#backcountryCamp#1']) {
+        const { token, cookie } = issueAdmission('user-123', fk, 'dk', SECRET, 15, now + 3600);
+        expect(cookie).toMatch(new RegExp(`^bcparks-admission-backcountry=${token.replace('.', '\\.')};`));
+      }
+      expect(issueAdmission('user-123', 'MODE2#global#1', 'dk', SECRET, 15, now + 3600).cookie).toMatch(/^bcparks-admission=/);
     });
 
     it('refuses to issue when no window end is known', () => {

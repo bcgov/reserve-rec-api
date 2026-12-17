@@ -1,5 +1,7 @@
 'use strict';
 
+const { Exception } = require('/opt/base');
+
 const DAYUSE = 'dayuse';
 
 // An activityType not listed here counts as day use, so only types mapped on purpose leave the day-use gate.
@@ -9,7 +11,43 @@ const OFFERING_ACTIVITY_TYPES = {
 };
 
 const MODE2_COLLECTION_ID = 'MODE2';
-const DAYUSE_MODE2_FACILITY_KEY = 'MODE2#global#1';
+
+// Each offering's Mode 2 and admission ids. Day use keeps the ids it had before Mode 2 was per offering,
+// so nothing stored moves; that is why its key says global.
+const OFFERING_IDS = {
+  dayuse: {
+    mode2FacilityKey: 'MODE2#global#1',
+    mode2PointerSk: 'ACTIVE',
+    mode2RunPk: 'MODE2RUN',
+    cookieName: 'bcparks-admission',
+    viewerFunctions: [
+      { env: 'VIEWER_FUNCTION_NAME', prefix: '' },
+      { env: 'FRONT_DOOR_VIEWER_FUNCTION_NAME', prefix: '/dayuse' },
+    ],
+  },
+  backcountry: {
+    mode2FacilityKey: 'MODE2#backcountry#1',
+    mode2PointerSk: 'ACTIVE#backcountry',
+    mode2RunPk: 'MODE2RUN#backcountry',
+    cookieName: 'bcparks-admission-backcountry',
+    viewerFunctions: [{ env: 'BACKCOUNTRY_VIEWER_FUNCTION_NAME', prefix: '/backcountry' }],
+  },
+};
+const OFFERINGS = Object.keys(OFFERING_ACTIVITY_TYPES);
+
+/** A request's `offering`: missing is day use, anything not offered is a 400 Exception. */
+function parseOffering(value) {
+  if (value == null || value === '') return DAYUSE;
+  if (!OFFERINGS.includes(value)) {
+    throw new Exception(`offering must be one of ${OFFERINGS.join(', ')}`, { code: 400 });
+  }
+  return value;
+}
+
+/** Prefix of every Mode 2 queue id of an offering, one per local date. */
+function mode2QueuePrefix(offering) {
+  return `QUEUE#${OFFERING_IDS[offering].mode2FacilityKey}#`;
+}
 
 /** The offering a booking or queue of this activityType belongs to. */
 function offeringFor(activityType) {
@@ -24,14 +62,15 @@ function offeringFor(activityType) {
  * Mode 2 is an exact match, so a Mode 1 key that merely starts with MODE2 never counts as Mode 2.
  */
 function facilityScope(facilityKey) {
-  if (facilityKey === DAYUSE_MODE2_FACILITY_KEY) return { off: DAYUSE, m: 2 };
+  const mode2 = OFFERINGS.find(off => OFFERING_IDS[off].mode2FacilityKey === facilityKey);
+  if (mode2) return { off: mode2, m: 2 };
   const [, activityType] = String(facilityKey ?? '').split('#');
   return { off: offeringFor(activityType), m: 1 };
 }
 
-/** The offering an active Mode 2 queue holds; one from before offerings were recorded is day use's. */
-function mode2Offering(meta) {
-  return facilityScope(meta.facilityKey || DAYUSE_MODE2_FACILITY_KEY).off;
+/** The offering of a queue id (QUEUE#collectionId#activityType#activityId#date). */
+function queueOffering(queueId) {
+  return facilityScope(String(queueId ?? '').split('#').slice(1, 4).join('#')).off;
 }
 
 /** A token's offering and mode; a token without `off` predates the claims and is read from its facility key. */
@@ -64,10 +103,13 @@ function admissionSatisfies(payload, { activityType, facilityKey, startDate, mod
 
 module.exports = {
   DAYUSE,
+  OFFERINGS,
+  OFFERING_IDS,
   MODE2_COLLECTION_ID,
-  DAYUSE_MODE2_FACILITY_KEY,
+  parseOffering,
+  mode2QueuePrefix,
   offeringFor,
   facilityScope,
-  mode2Offering,
+  queueOffering,
   admissionSatisfies,
 };
