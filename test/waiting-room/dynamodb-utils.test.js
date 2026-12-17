@@ -266,12 +266,19 @@ describe('queue entries', () => {
   });
 
   it('setDisconnectedAt and setConnectionId update the entry row', async () => {
-    await db.setDisconnectedAt(queueId, 'u-1');
+    await expect(db.setDisconnectedAt(queueId, 'u-1', 'conn-9')).resolves.toBe(true);
     await db.setConnectionId(queueId, 'u-1', 'conn-9');
     expect(sent(0).input.UpdateExpression).toBe('SET disconnectedAt = :now');
+    expect(sent(0).input.ConditionExpression).toBe('connectionId = :cid');
+    expect(sentValues(0)).toMatchObject({ ':cid': 'conn-9' });
     expect(sent(1).input.UpdateExpression).toBe('SET connectionId = :cid REMOVE disconnectedAt');
     expect(sentValues(1)).toEqual({ ':cid': 'conn-9' });
     expect(unmarshall(sent(1).input.Key)).toEqual({ pk: queueId, sk: 'ENTRY#u-1' });
+  });
+
+  it('setDisconnectedAt does nothing when the entry holds a newer connection', async () => {
+    mockSend.mockRejectedValueOnce(Object.assign(new Error('cond'), { name: 'ConditionalCheckFailedException' }));
+    await expect(db.setDisconnectedAt(queueId, 'u-1', 'conn-old')).resolves.toBe(false);
   });
 });
 

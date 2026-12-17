@@ -26,6 +26,10 @@ const logger = createLogger({
         }
       }
 
+      // winston merges object arguments into info but drops the rest, such as logger.debug('event:', JSON.stringify(e))
+      const extra = (info[Symbol.for('splat')] || []).filter((a) => a === null || typeof a !== 'object');
+      if (extra.length) msg = [msg, ...extra.map(String)].join(' ');
+
       // Handle metadata
       const { level, message, timestamp, ...rest } = info;
       let restStr = '';

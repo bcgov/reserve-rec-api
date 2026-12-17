@@ -209,8 +209,7 @@ async function decrementAdmittedCount(queueId, count) {
 }
 
 // ─── Active Mode 2 pointer ─────────────────────────────────────────────────────
-// One item naming the active Mode 2 queue, so readers never rebuild its id from
-// the clock (the UTC date rolls over mid-afternoon Pacific).
+// One item naming the active Mode 2 queue, so readers never rebuild its id from the clock.
 
 const MODE2_POINTER_KEY = { pk: 'MODE2', sk: 'ACTIVE' };
 
@@ -259,11 +258,8 @@ async function restoreActiveMode2QueueId(queueId) {
 const ACTIVE_MODE2_CACHE_MS = 5000;
 let activeMode2Cache = null;
 
-/**
- * The active Mode 2 queue's META, or null when Mode 2 is off or its queue is closed.
- * Every booking reads this, so answers are cached per container for 5 s;
- * a failed read throws and is not cached.
- */
+/** The active Mode 2 queue's META, or null when Mode 2 is off or its queue is closed.
+ *  Every booking reads this, so answers are cached per container for 5 s; a failed read is not cached. */
 async function getActiveMode2Meta() {
   const now = Date.now();
   if (activeMode2Cache && activeMode2Cache.expires > now) return activeMode2Cache.meta;
@@ -298,6 +294,112 @@ async function claimMode2Release(queueId, readLastReleasedAt, now) {
     if (err.name === 'ConditionalCheckFailedException') return false;
     throw err;
   }
+}
+
+// ─── Mode 2 schedules (pk=MODE2SCHEDULE, sk=<id>) and runs (pk=MODE2RUN, sk=<local date>) ───
+// Neither has sk=META or an ENTRY# sk, so the queue and entry scans skip them.
+
+const MODE2_SCHEDULE_PK = 'MODE2SCHEDULE';
+const MODE2_RUN_PK = 'MODE2RUN';
+const MODE2_RUN_TTL_SECONDS = 30 * 24 * 60 * 60;
+
+async function queryAll(params) {
+  const items = [];
+  let lastKey;
+  do {
+    if (lastKey) params.ExclusiveStartKey = lastKey;
+    const result = await getClient().send(new QueryCommand(params));
+    if (result.Items) items.push(...result.Items.map(i => unmarshall(i)));
+    lastKey = result.LastEvaluatedKey;
+  } while (lastKey);
+  return items;
+}
+
+const stripKeys = ({ pk, sk, ...rest }) => rest;
+
+async function listMode2Schedules() {
+  const items = await queryAll({
+    TableName: TABLE_NAME,
+    KeyConditionExpression: 'pk = :pk',
+    ExpressionAttributeValues: marshall({ ':pk': MODE2_SCHEDULE_PK }),
+  });
+  return items.map(stripKeys);
+}
+
+async function getMode2Schedule(scheduleId) {
+  const result = await getClient().send(new GetItemCommand({
+    TableName: TABLE_NAME,
+    Key: marshall({ pk: MODE2_SCHEDULE_PK, sk: scheduleId }),
+  }));
+  return result.Item ? stripKeys(unmarshall(result.Item)) : null;
+}
+
+/** Writes a schedule only if the stored one still has `expectedUpdatedAt`, or, without it, if none exists.
+ *  Returns false when that condition fails. */
+async function putMode2Schedule(schedule, expectedUpdatedAt = null) {
+  try {
+    await getClient().send(new PutItemCommand({
+      TableName: TABLE_NAME,
+      Item: marshall({ pk: MODE2_SCHEDULE_PK, sk: schedule.scheduleId, ...schedule }, { removeUndefinedValues: true }),
+      ConditionExpression: expectedUpdatedAt ? 'updatedAt = :expected' : 'attribute_not_exists(pk)',
+      ...(expectedUpdatedAt && { ExpressionAttributeValues: marshall({ ':expected': expectedUpdatedAt }) }),
+    }));
+    return true;
+  } catch (err) {
+    if (err.name === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
+}
+
+/** Returns false when no such schedule exists. */
+async function deleteMode2Schedule(scheduleId) {
+  try {
+    await getClient().send(new DeleteItemCommand({
+      TableName: TABLE_NAME,
+      Key: marshall({ pk: MODE2_SCHEDULE_PK, sk: scheduleId }),
+      ConditionExpression: 'attribute_exists(pk)',
+    }));
+    return true;
+  } catch (err) {
+    if (err.name === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
+}
+
+async function getMode2Run(date) {
+  const result = await getClient().send(new GetItemCommand({
+    TableName: TABLE_NAME,
+    Key: marshall({ pk: MODE2_RUN_PK, sk: date }),
+  }));
+  return result.Item ? stripKeys(unmarshall(result.Item)) : null;
+}
+
+/** Runs on or after `fromDate`, newest first. */
+async function listMode2Runs(fromDate) {
+  const items = await queryAll({
+    TableName: TABLE_NAME,
+    KeyConditionExpression: 'pk = :pk AND sk >= :from',
+    ExpressionAttributeValues: marshall({ ':pk': MODE2_RUN_PK, ':from': fromDate }),
+    ScanIndexForward: false,
+  });
+  return items.map(stripKeys);
+}
+
+/** Records a date's `on` or `off` outcome ({ result, message, at }), keeping the other one. */
+async function recordMode2Run(date, step, outcome, { scheduleId, queueId }) {
+  await getClient().send(new UpdateItemCommand({
+    TableName: TABLE_NAME,
+    Key: marshall({ pk: MODE2_RUN_PK, sk: date }),
+    UpdateExpression: `SET #step = :outcome, #date = :date, scheduleId = :scheduleId, #ttl = :ttl${queueId ? ', queueId = :queueId' : ''}`,
+    ExpressionAttributeNames: { '#step': step, '#date': 'date', '#ttl': 'ttl' },
+    ExpressionAttributeValues: marshall({
+      ':outcome': outcome,
+      ':date': date,
+      ':scheduleId': scheduleId,
+      ':ttl': Math.floor(Date.now() / 1000) + MODE2_RUN_TTL_SECONDS,
+      ...(queueId && { ':queueId': queueId }),
+    }),
+  }));
 }
 
 // ─── Queue Entry operations ───────────────────────────────────────────────────
@@ -404,14 +506,23 @@ async function abandonQueueEntry(queueId, userId) {
 
 /**
  * Sets disconnectedAt on a Queue Entry (called by WebSocket disconnect handler).
+ * Only while the entry still holds this connection: a late $disconnect from a replaced
+ * socket must not mark a connected user as gone. Returns false when it did nothing.
  */
-async function setDisconnectedAt(queueId, userId) {
-  await getClient().send(new UpdateItemCommand({
-    TableName: TABLE_NAME,
-    Key: marshall({ pk: queueId, sk: buildEntrySk(userId) }),
-    UpdateExpression: 'SET disconnectedAt = :now',
-    ExpressionAttributeValues: marshall({ ':now': Math.floor(Date.now() / 1000) }),
-  }));
+async function setDisconnectedAt(queueId, userId, connectionId) {
+  try {
+    await getClient().send(new UpdateItemCommand({
+      TableName: TABLE_NAME,
+      Key: marshall({ pk: queueId, sk: buildEntrySk(userId) }),
+      UpdateExpression: 'SET disconnectedAt = :now',
+      ConditionExpression: 'connectionId = :cid',
+      ExpressionAttributeValues: marshall({ ':now': Math.floor(Date.now() / 1000), ':cid': connectionId }),
+    }));
+    return true;
+  } catch (err) {
+    if (err.name === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
 }
 
 /**
@@ -632,8 +743,7 @@ async function scanExpiredEntries(status, expiredAttr = null, expiryThreshold = 
   return items;
 }
 
-// ─── Connection record operations ─────────────────────────────────────────────
-// Stored as pk=CONN#{connectionId}, sk=META
+// ─── Connection records (pk=CONN#{connectionId}, sk=META) ─────────────────────
 // Used to look up (queueId, userId) in the $disconnect handler.
 
 /**
@@ -794,6 +904,14 @@ module.exports = {
   getActiveMode2Meta,
   clearActiveMode2Cache,
   claimMode2Release,
+  // Mode 2 schedules and runs
+  listMode2Schedules,
+  getMode2Schedule,
+  putMode2Schedule,
+  deleteMode2Schedule,
+  getMode2Run,
+  listMode2Runs,
+  recordMode2Run,
   // Queue Entry
   getQueueEntry,
   putQueueEntry,

@@ -134,3 +134,7 @@ Key config values (with defaults):
 | `opensearchReferenceDataIndexName` | `""` | OpenSearch index for reference data |
 | `opensearchTransactionalDataIndexName` | `""` | OpenSearch index for transactional data |
 | `opensearchUserIndexName` | `""` | OpenSearch index for users |
+
+## Waiting room Mode 2 schedules
+
+Superadmins manage Mode 2 schedules on the admin waiting room page (`/waiting-room/mode2/schedules`); pause one there, or edit it to skip a date. `WrMode2Scheduler` runs every minute, turns Mode 2 on at a schedule's on time and turns any Mode 2 run off at its `autoOffAt`: at most 3 hours after its first release, or after it was turned on with no first release, however it was turned on. Failed runs, crashes and missed runs alarm to the ops alert topic.
