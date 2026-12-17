@@ -123,6 +123,15 @@ describe('list-queues handler', () => {
     expect(queues[1]).not.toHaveProperty('firstReleaseAt');
   });
 
+  it('includes when a Mode 2 queue turns off and which schedule turned it on', async () => {
+    const autoOffAt = '2023-11-15T01:30:00.000Z';
+    db.scanAllQueueMetas.mockResolvedValue([
+      { ...mockQueue, pk: 'QUEUE#MODE2#global#1#2023-11-14', autoOffAt, scheduleId: 'sched-1' },
+    ]);
+    const res = await handler({ queryStringParameters: {} });
+    expect(JSON.parse(res.body).data.queues[0]).toMatchObject({ autoOffAt, scheduleId: 'sched-1' });
+  });
+
   it('returns 400 for invalid status', async () => {
     const res = await handler({ queryStringParameters: { status: 'invalid' } });
     expect(res.statusCode).toBe(400);
@@ -714,15 +723,133 @@ describe('toggle-mode2 handler', () => {
       expect(db.clearActiveMode2QueueId).not.toHaveBeenCalled();
     });
 
-    it('closes a reopened queue but keeps the pointer it already had when the CloudFront update fails', async () => {
+    it('opens today\'s queue, not the closed one a stale pointer names', async () => {
       db.getActiveMode2QueueId.mockResolvedValue('QUEUE#MODE2#global#1#2023-11-13');
-      db.getQueueMeta.mockResolvedValue({ pk: 'QUEUE#MODE2#global#1#2023-11-13', queueStatus: 'closed' });
+      db.getQueueMeta.mockImplementation(async id => (id === 'QUEUE#MODE2#global#1#2023-11-13'
+        ? { pk: id, queueStatus: 'closed', totalEntries: 9, admittedCount: 4 } : undefined));
+
+      const res = await handler({ body: JSON.stringify({ active: true }) });
+
+      expect(JSON.parse(res.body).data.queueId).toBe('QUEUE#MODE2#global#1#2023-11-14');
+      expect(db.putQueueMeta.mock.calls[0][0]).toMatchObject({ pk: 'QUEUE#MODE2#global#1#2023-11-14', totalEntries: 0 });
+      expect(db.setActiveMode2QueueId).toHaveBeenCalledWith('QUEUE#MODE2#global#1#2023-11-14');
+    });
+
+    it('closes the new queue and points back at the stale one when the CloudFront update fails', async () => {
+      db.getActiveMode2QueueId.mockResolvedValue('QUEUE#MODE2#global#1#2023-11-13');
+      db.getQueueMeta.mockImplementation(async id => (id === 'QUEUE#MODE2#global#1#2023-11-13'
+        ? { pk: id, queueStatus: 'closed' } : undefined));
       mockCFSend.mockRejectedValue(new Error('CF error'));
 
       await handler({ body: JSON.stringify({ active: true }) });
 
-      expect(db.updateQueueMetaStatus).toHaveBeenCalledWith('QUEUE#MODE2#global#1#2023-11-13', 'closed');
+      expect(db.updateQueueMetaStatus).toHaveBeenCalledWith('QUEUE#MODE2#global#1#2023-11-14', 'closed');
+      expect(db.setActiveMode2QueueId).toHaveBeenLastCalledWith('QUEUE#MODE2#global#1#2023-11-13');
       expect(db.clearActiveMode2QueueId).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('an off that fails partway', () => {
+    const QUEUE = 'QUEUE#MODE2#global#1#2023-11-14';
+    beforeEach(() => {
+      db.getActiveMode2QueueId.mockResolvedValue(QUEUE);
+      db.scanQueuesByStatus.mockResolvedValue([{ pk: QUEUE, queueStatus: 'releasing' }]);
+    });
+
+    it('keeps the pointer when the pass-through cannot be published, so it can be retried', async () => {
+      mockCFSend.mockRejectedValue(new Error('CF error'));
+      const res = await handler({ body: JSON.stringify({ active: false }) });
+      expect(res.statusCode).toBe(500);
+      expect(db.updateQueueMetaStatus).toHaveBeenCalledWith(QUEUE, 'closed');
+      expect(db.clearActiveMode2QueueId).not.toHaveBeenCalled();
+    });
+
+    it('keeps the pointer when releasing waiting users fails', async () => {
+      db.queryQueueEntries.mockResolvedValue([{ pk: QUEUE, userId: 'u1', status: 'waiting' }]);
+      db.updateQueueEntryStatus.mockRejectedValue(new Error('DDB error'));
+      await handler({ body: JSON.stringify({ active: false }) });
+      expect(mockCFSend).not.toHaveBeenCalled();
+      expect(db.clearActiveMode2QueueId).not.toHaveBeenCalled();
+    });
+
+    it('on retry, releases the pointer queue\'s users though it is already closed, then publishes and clears', async () => {
+      db.scanQueuesByStatus.mockResolvedValue([]);
+      db.queryQueueEntries.mockResolvedValue([{ pk: QUEUE, userId: 'u1', status: 'waiting' }]);
+      db.updateQueueEntryStatus.mockResolvedValue({});
+      await handler({ body: JSON.stringify({ active: false }) });
+      expect(db.updateQueueEntryStatus).toHaveBeenCalledWith(QUEUE, 'u1', 'abandoned', null, { abandonedAt: NOW_UNIX });
+      expect(cfCommandSequence()).toEqual(['Get', 'Update', 'Publish']);
+      expect(db.clearActiveMode2QueueId.mock.invocationCallOrder[0])
+        .toBeGreaterThan(mockCFSend.mock.invocationCallOrder[2]);
+    });
+  });
+
+  describe('queue id and same-day resume', () => {
+    it('names the queue for the local date, not the UTC one, at 17:30 local', async () => {
+      Date.now.mockReturnValue(Date.parse('2026-07-15T00:30:00Z'));
+      const res = await handler({ body: JSON.stringify({ active: true }) });
+      expect(JSON.parse(res.body).data.queueId).toBe('QUEUE#MODE2#global#1#2026-07-14');
+    });
+
+    it('resumes the same queue, counters kept, on Deactivate then Activate the same local day', async () => {
+      Date.now.mockReturnValue(Date.parse('2026-07-14T14:00:00Z'));
+      const first = JSON.parse((await handler({ body: JSON.stringify({ active: true }) })).body).data.queueId;
+      const storedMeta = { ...db.putQueueMeta.mock.calls[0][0], totalEntries: 40, admittedCount: 25 };
+
+      db.getActiveMode2QueueId.mockResolvedValue(first);
+      db.scanQueuesByStatus.mockResolvedValue([storedMeta]);
+      await handler({ body: JSON.stringify({ active: false }) });
+
+      Date.now.mockReturnValue(Date.parse('2026-07-15T00:30:00Z'));
+      db.getActiveMode2QueueId.mockResolvedValue(null);
+      db.getQueueMeta.mockResolvedValue({ ...storedMeta, queueStatus: 'closed' });
+      db.putQueueMeta.mockClear();
+      const second = JSON.parse((await handler({ body: JSON.stringify({ active: true }) })).body).data.queueId;
+
+      expect(first).toBe('QUEUE#MODE2#global#1#2026-07-14');
+      expect(second).toBe(first);
+      expect(db.putQueueMeta.mock.calls[0][0]).toMatchObject({ pk: first, queueStatus: 'releasing', totalEntries: 40, admittedCount: 25 });
+    });
+  });
+
+  describe('stayOnMinutes', () => {
+    const MIN = 60 * 1000;
+    const activate = extra => handler({ body: JSON.stringify({ active: true, ...extra }) });
+    const storedAutoOffAt = () => db.putQueueMeta.mock.calls[0][0].autoOffAt;
+
+    it('turns off stayOnMinutes after the first release', async () => {
+      const firstReleaseAt = new Date(NOW_UNIX * 1000 + 30 * MIN).toISOString();
+      const res = await activate({ firstReleaseAt, stayOnMinutes: 60 });
+      expect(res.statusCode).toBe(200);
+      expect(storedAutoOffAt()).toBe(new Date(NOW_UNIX * 1000 + 90 * MIN).toISOString());
+      expect(JSON.parse(res.body).data.autoOffAt).toBe(storedAutoOffAt());
+    });
+
+    it('counts from now when there is no first release time', async () => {
+      await activate({ stayOnMinutes: 30 });
+      expect(storedAutoOffAt()).toBe(new Date(NOW_UNIX * 1000 + 30 * MIN).toISOString());
+    });
+
+    it('uses 180 minutes when the request has none', async () => {
+      await activate({});
+      expect(storedAutoOffAt()).toBe(new Date(NOW_UNIX * 1000 + 180 * MIN).toISOString());
+    });
+
+    it('drops the scheduleId of an earlier scheduled run when turned on by hand', async () => {
+      db.getQueueMeta.mockResolvedValue({ scheduleId: 'sched-1', queueStatus: 'closed', totalEntries: 3 });
+      await activate({ stayOnMinutes: 30 });
+      expect(db.putQueueMeta.mock.calls[0][0]).not.toHaveProperty('scheduleId');
+    });
+
+    it.each([0, 14, 181, 60.5, '60'])('refuses stayOnMinutes %p with 400 and writes nothing', async (stayOnMinutes) => {
+      const res = await activate({ stayOnMinutes });
+      expect(res.statusCode).toBe(400);
+      expect(db.putQueueMeta).not.toHaveBeenCalled();
+      expect(mockCFSend).not.toHaveBeenCalled();
+    });
+
+    it.each([15, 180])('accepts stayOnMinutes %p', async (stayOnMinutes) => {
+      expect((await activate({ stayOnMinutes })).statusCode).toBe(200);
     });
   });
 
