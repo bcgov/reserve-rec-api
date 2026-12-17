@@ -380,6 +380,27 @@ describe("Bookings POST handler", () => {
         expect(createBooking).not.toHaveBeenCalled();
       });
 
+      it("books backcountry without admission while day-use Mode 2 is on", async () => {
+        const body = { ...JSON.parse(event.body), activityType: "backcountryCamp" };
+        await handler({ body: JSON.stringify(body) }, context);
+        expect(createBooking).toHaveBeenCalled();
+      });
+
+      it("sends a Mode 2 admission to the facility's open queue instead of booking", async () => {
+        const { validateToken } = require("../../src/handlers/waiting-room/utils/token");
+        const { getHmacSigningKey } = require("../../src/handlers/waiting-room/utils/secrets");
+        getQueueMeta.mockResolvedValue({ queueStatus: "releasing" });
+        parseAdmissionCookie.mockReturnValue("token");
+        getHmacSigningKey.mockResolvedValue("key");
+        validateToken.mockReturnValue({ sid: "test-user-123", fk: "MODE2#global#1", dk: "", off: "dayuse", m: 2 });
+
+        const result = await handler(event, context);
+
+        expect(result.status).toBe(403);
+        expect(result.data).toMatchObject({ waitingRoom: true, queueId: "queue-1", code: "MODE1_QUEUE_OPEN" });
+        expect(createBooking).not.toHaveBeenCalled();
+      });
+
       it("books without admission when Mode 2 is off", async () => {
         getActiveMode2Meta.mockResolvedValue(null);
         await handler(event, context);

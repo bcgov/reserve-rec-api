@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const { facilityScope } = require('./offerings');
 
 /**
  * Generates an HMAC-SHA256 admission token.
@@ -20,7 +21,8 @@ function generateToken(sub, facilityKey, dateKey, secretKey, ttlMinutes = 15) {
 
 function signToken(sub, facilityKey, dateKey, secretKey, iat, exp) {
   const nonce = crypto.randomBytes(16).toString('hex');
-  const payload = { sid: sub, fk: facilityKey, dk: dateKey, iat, exp, nonce };
+  const { off, m } = facilityScope(facilityKey);
+  const payload = { sid: sub, fk: facilityKey, dk: dateKey, off, m, iat, exp, nonce };
   const payloadB64 = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const sig = crypto.createHmac('sha256', secretKey).update(payloadB64).digest('hex');
   return `${payloadB64}.${sig}`;
