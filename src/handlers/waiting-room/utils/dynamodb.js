@@ -506,14 +506,23 @@ async function abandonQueueEntry(queueId, userId) {
 
 /**
  * Sets disconnectedAt on a Queue Entry (called by WebSocket disconnect handler).
+ * Only while the entry still holds this connection: a late $disconnect from a replaced
+ * socket must not mark a connected user as gone. Returns false when it did nothing.
  */
-async function setDisconnectedAt(queueId, userId) {
-  await getClient().send(new UpdateItemCommand({
-    TableName: TABLE_NAME,
-    Key: marshall({ pk: queueId, sk: buildEntrySk(userId) }),
-    UpdateExpression: 'SET disconnectedAt = :now',
-    ExpressionAttributeValues: marshall({ ':now': Math.floor(Date.now() / 1000) }),
-  }));
+async function setDisconnectedAt(queueId, userId, connectionId) {
+  try {
+    await getClient().send(new UpdateItemCommand({
+      TableName: TABLE_NAME,
+      Key: marshall({ pk: queueId, sk: buildEntrySk(userId) }),
+      UpdateExpression: 'SET disconnectedAt = :now',
+      ConditionExpression: 'connectionId = :cid',
+      ExpressionAttributeValues: marshall({ ':now': Math.floor(Date.now() / 1000), ':cid': connectionId }),
+    }));
+    return true;
+  } catch (err) {
+    if (err.name === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
 }
 
 /**
