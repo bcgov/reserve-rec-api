@@ -12,6 +12,7 @@ const { activateMode2, deactivateMode2, autoOffMs } = require('../utils/mode2');
 const { scheduleForDate, runTimes } = require('../utils/mode2-schedule');
 const { localDate } = require('../utils/local-time');
 const { OFFERINGS } = require('../utils/offerings');
+const { notifyWaitingRoomChanged } = require('../utils/notify-admin');
 
 // How long a scheduled on keeps retrying, and how long an off may keep failing before it alerts.
 const RETRY_WINDOW_MS = 15 * 60 * 1000;
@@ -90,15 +91,20 @@ async function turnOnIfDue(offering, today, nowMs, activeMeta) {
     return;
   }
 
+  // A successful on publishes from activateMode2; a skipped or failed one only changes the run shown.
+  const notify = () => notifyWaitingRoomChanged({ offering, id: scheduleId });
+
   if (activeMeta) {
     logger.info(`Mode 2 scheduler: schedule ${scheduleId} skipped, Mode 2 already on (${activeMeta.pk})`);
     await record('on', outcome('skipped', 'Already on'), { scheduleId, queueId: activeMeta.pk });
+    await notify();
     return;
   }
 
   if (nowMs >= offMs - LATEST_ON_BEFORE_OFF_MS) {
     logger.error(`Mode 2 scheduler: schedule ${scheduleId} not turned on, too close to its end time ${iso(offMs)}`);
     await record('on', outcome('failed', 'Too close to its end time to turn on'), { scheduleId });
+    await notify();
     return;
   }
 
@@ -118,6 +124,7 @@ async function turnOnIfDue(offering, today, nowMs, activeMeta) {
   } catch (err) {
     logger.error(`Mode 2 scheduler: schedule ${scheduleId} could not turn Mode 2 on: ${err.message}`);
     await record('on', outcome('failed', err.message), { scheduleId });
+    await notify();
   }
 }
 

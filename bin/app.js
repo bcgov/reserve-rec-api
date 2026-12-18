@@ -351,6 +351,8 @@ class CDKProject {
     dep(adminRealtimeStack, adminIdentityStack);
     dep(adminRealtimeStack, transactionalDataStack);
     dep(adminRealtimeStack, referenceDataStack);
+    dep(adminApiStack, adminRealtimeStack);
+    dep(waitingRoomStack, adminRealtimeStack);
     // roleAggregatorStack.addDependency(adminIdentityStack);
     // roleAggregatorStack.addDependency(publicIdentityStack);
     // roleAggregatorStack.addDependency(openSearchStack);

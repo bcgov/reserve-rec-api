@@ -355,16 +355,18 @@ async function putMode2Schedule(schedule, expectedUpdatedAt = null) {
 }
 
 /** Returns false when no such schedule exists. */
+/** Deletes a schedule; returns the deleted schedule, or null when there was none. */
 async function deleteMode2Schedule(scheduleId) {
   try {
-    await getClient().send(new DeleteItemCommand({
+    const result = await getClient().send(new DeleteItemCommand({
       TableName: TABLE_NAME,
       Key: marshall({ pk: MODE2_SCHEDULE_PK, sk: scheduleId }),
       ConditionExpression: 'attribute_exists(pk)',
+      ReturnValues: 'ALL_OLD',
     }));
-    return true;
+    return stripKeys(unmarshall(result.Attributes));
   } catch (err) {
-    if (err.name === 'ConditionalCheckFailedException') return false;
+    if (err.name === 'ConditionalCheckFailedException') return null;
     throw err;
   }
 }

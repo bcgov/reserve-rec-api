@@ -43,6 +43,18 @@ Server to client, one per event:
 - Delivery is at least once. The client deduplicates on `(type, id, collectionId)`
   and ignores types it does not handle.
 
+## Topics
+
+- `customers`: new sign-ups (superadmins) and, behind the staff events flag,
+  customers new to a park (that park's staff). From the transactional table stream.
+- `waitingRoom`: superadmins only, like the waiting room admin routes. Sent by
+  the waiting room Lambdas through `notifyWaitingRoomChanged()`
+  (`src/handlers/waiting-room/utils/notify-admin.js`) when Mode 2 turns on or
+  off, a release admits someone or closes a queue, a Mode 2 schedule is created,
+  edited or deleted, or a scheduled on is skipped or fails. Each event is
+  `type: "changed"`, `id` the queue or schedule id, `data: { offering }`. Joins
+  send nothing.
+
 ## Adding a topic
 
 Every topic needs an entry in `TOPICS` in `topics.js` with:
@@ -100,9 +112,27 @@ stack needs `dep(<yourStack>, adminRealtimeStack)` in `bin/app.js`, so the SSM
 parameters exist before its first deploy. It adds
 `execute-api:ManageConnections` on the stage, Query, BatchGetItem and
 DeleteItem on `AdminRealtimeTable`, and sets `ADMIN_REALTIME_TABLE_NAME` and
-`WEBSOCKET_MANAGEMENT_ENDPOINT`. Add the base and awsUtils layers yourself.
+`ADMIN_REALTIME_MANAGEMENT_ENDPOINT` (not `WEBSOCKET_MANAGEMENT_ENDPOINT`, which
+the waiting room Lambdas use for their own socket). Add the base and awsUtils layers yourself.
 Inside AdminRealtimeStack use the method `this.grantRealtimePublish(fn)`
 instead; that stack cannot read its own SSM parameters on first deploy.
+
+### Refetch an admin page when its data changes
+
+When a page already has loaders for its data, send no data in the event; tell
+the page to load again:
+
+1. Add a topic with `source: null` and an `audience` that matches the page's
+   REST routes.
+2. Where the data changes, call `publish('<topic>', { type: 'changed', id })`,
+   with only what the page needs to filter in `data`. Catch its errors so the
+   change itself never fails because the feed did; skip it when the feed's
+   environment variables are not set, so tests and environments without the
+   feed work. `notifyWaitingRoomChanged()` does both.
+3. Grant the function with `grantRealtimePublish(fn)` and add the stack `dep()`.
+4. In the admin page: `realtime.refetchOn('<topic>').subscribe(() => this.load())`.
+   It fires once per burst of events and again after a reconnect, to catch up
+   on events missed while the socket was down.
 
 ### From a new source table
 
@@ -182,7 +212,8 @@ do not read it.
 
 The admin app subscribes with `RealtimeService.topic$('<name>')`, which opens
 the socket while at least one topic has subscribers. Handle the new topic's
-types there and ignore the rest.
+types there and ignore the rest. A page that only reloads on change uses
+`RealtimeService.refetchOn('<name>')` instead.
 
 ## Testing
 

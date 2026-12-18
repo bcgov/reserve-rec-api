@@ -15,7 +15,10 @@ jest.mock('../../src/handlers/waiting-room/utils/dynamodb', () => ({
   listMode2Runs: jest.fn(),
 }));
 
+jest.mock('../../src/handlers/admin-realtime/publish', () => ({ publish: jest.fn() }));
+
 const db = require('../../src/handlers/waiting-room/utils/dynamodb');
+const { publish } = require('../../src/handlers/admin-realtime/publish');
 const { handler } = require('../../src/handlers/waiting-room/admin/mode2-schedules');
 
 const NOW = Date.parse('2026-12-16T20:00:00Z'); // 13:00 local
@@ -50,7 +53,11 @@ beforeEach(() => {
     store[s.scheduleId] = s;
     return true;
   });
-  db.deleteMode2Schedule.mockImplementation(async id => id in store && delete store[id]);
+  db.deleteMode2Schedule.mockImplementation(async (id) => {
+    const deleted = store[id] ?? null;
+    delete store[id];
+    return deleted;
+  });
   db.getMode2Run.mockImplementation(async () => todayRun);
   db.listMode2Runs.mockResolvedValue([]);
 });
@@ -288,5 +295,32 @@ describe('DELETE', () => {
 
   it('returns 404 for an unknown schedule', async () => {
     expect((await call('DELETE', { scheduleId: 'nope' })).status).toBe(404);
+  });
+});
+
+describe('admin realtime feed', () => {
+  const changed = (id, offering) => ['waitingRoom', { type: 'changed', id, data: { offering } }];
+
+  beforeEach(() => {
+    process.env.ADMIN_REALTIME_TABLE_NAME = 'AdminRealtimeTable';
+    process.env.ADMIN_REALTIME_MANAGEMENT_ENDPOINT = 'https://admin-ws.example.com/ws';
+    publish.mockResolvedValue({ sent: 1, failed: 0, gone: 0, expired: 0 });
+  });
+  afterEach(() => {
+    delete process.env.ADMIN_REALTIME_TABLE_NAME;
+    delete process.env.ADMIN_REALTIME_MANAGEMENT_ENDPOINT;
+  });
+
+  it("tells admin pages on create, update and delete, with the schedule's offering", async () => {
+    const saved = (await call('POST', { body: { ...once, offering: 'backcountry' } })).data.schedule;
+    await call('PUT', { scheduleId: saved.scheduleId, body: { ...once, enabled: false, updatedAt: saved.updatedAt } });
+    await call('DELETE', { scheduleId: saved.scheduleId });
+    expect(publish.mock.calls).toEqual(Array(3).fill(changed(saved.scheduleId, 'backcountry')));
+  });
+
+  it('sends nothing for a refused change', async () => {
+    await call('DELETE', { scheduleId: 'nope' });
+    await call('POST', { body: { ...once, batchSize: 0 } });
+    expect(publish).not.toHaveBeenCalled();
   });
 });
