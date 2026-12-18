@@ -5,8 +5,21 @@ const { validateBookingDates } = require("../dates");
 const { batchTransactData, isTransactionConflict } = require("/opt/dynamodb");
 const { parseAdmissionCookie, validateToken } = require('../../waiting-room/utils/token');
 const { getHmacSigningKey } = require('../../waiting-room/utils/secrets');
-const { getQueueMeta, buildQueueId, getActiveMode2Meta } = require('../../waiting-room/utils/dynamodb');
+const { getQueueMeta, getQueueEntry, buildQueueId, getActiveMode2Meta } = require('../../waiting-room/utils/dynamodb');
+const { isAdmissionSuperseded } = require('../../waiting-room/utils/session');
+const { offeringFor, admissionSatisfies } = require('../../waiting-room/utils/offerings');
 const { GENERIC_FAILURE_MESSAGE, refused } = require('../refusals');
+
+const ADMISSION_REFUSALS = {
+  OFFERING_MISMATCH: 'Admission is for a different waiting room',
+  MODE1_QUEUE_OPEN: 'This facility and date have their own waiting room',
+  MODE2_REQUIRED: 'Admission is for a different waiting room',
+  FACILITY_MISMATCH: 'Admission is locked to a different facility',
+  DATE_MISMATCH: 'Admission is locked to a different date',
+};
+
+const waitingRoomUnavailable = () =>
+  refused('waiting_room', "We couldn't confirm your place in the waiting room. Try again in a moment.", 503, { code: 'WAITING_ROOM_UNAVAILABLE' });
 
 exports.handler = async (event, context) => {
   logger.info("Bookings POST Activated", requestIdentity(event));
@@ -78,25 +91,27 @@ exports.handler = async (event, context) => {
 
     // Waiting room enforcement — only when the table is configured
     if (process.env.WAITING_ROOM_TABLE_NAME && process.env.HMAC_SIGNING_KEY_ARN) {
-      let waitingRoomActive = false;
+      let mode1Open = false;
+      let mode2On = false;
       const facilityKey = `${collectionId}#${activityType}#${activityId}`;
+      const offering = offeringFor(activityType);
       const queueId = buildQueueId(collectionId, activityType, activityId, startDate);
 
       try {
         const queueMeta = await getQueueMeta(queueId);
-        waitingRoomActive = !!(queueMeta && queueMeta.queueStatus !== 'closed');
-        if (!waitingRoomActive) {
-          waitingRoomActive = !!(await getActiveMode2Meta());
+        mode1Open = !!(queueMeta && queueMeta.queueStatus !== 'closed');
+        if (!mode1Open) {
+          mode2On = !!(await getActiveMode2Meta(offering));
         }
       } catch (err) {
         // Fail closed: a throttled read under load must not skip admission.
         logger.error('Failed to check waiting room status:', err);
-        throw refused('waiting_room', "We couldn't confirm your place in the waiting room. Try again in a moment.", 503, { code: 'WAITING_ROOM_UNAVAILABLE' });
+        throw waitingRoomUnavailable();
       }
 
-      if (waitingRoomActive) {
+      if (mode1Open || mode2On) {
         const cookieHeader = event.headers?.cookie || event.headers?.Cookie || '';
-        const admissionToken = parseAdmissionCookie(cookieHeader);
+        const admissionToken = parseAdmissionCookie(cookieHeader, offering);
 
         if (!admissionToken) {
           throw refused('waiting_room', 'Waiting room required for this booking', 403, { waitingRoom: true, queueId });
@@ -120,18 +135,25 @@ exports.handler = async (event, context) => {
           throw refused('waiting_room', 'Admission token does not match authenticated user', 403, { code: 'USER_MISMATCH' });
         }
 
-        // Mode 2 tokens grant site-wide access — skip facility/date lock.
-        // Exact match required; prefix check would allow any collectionId starting with 'MODE2'
-        // to bypass facility/date enforcement.
-        const isMode2Admission = admissionPayload.fk === 'MODE2#global#1';
-        if (!isMode2Admission) {
-          if (admissionPayload.fk !== facilityKey) {
-            throw refused('waiting_room', 'Admission is locked to a different facility', 403, { code: 'FACILITY_MISMATCH' });
-          }
+        const admission = admissionSatisfies(admissionPayload, { activityType, facilityKey, startDate, mode1Open });
+        if (!admission.ok) {
+          // Only an open Mode 1 queue can be joined from the booking's own params; sending the
+          // client to a closed or missing one would bounce it straight back here.
+          const redirect = mode1Open && !['FACILITY_MISMATCH', 'DATE_MISMATCH'].includes(admission.code)
+            ? { waitingRoom: true, queueId } : {};
+          throw refused('waiting_room', ADMISSION_REFUSALS[admission.code], 403, { ...redirect, code: admission.code });
+        }
 
-          if (admissionPayload.dk !== startDate) {
-            throw refused('waiting_room', 'Admission is locked to a different date', 403, { code: 'DATE_MISMATCH' });
-          }
+        // The token's fk and dk name the queue it was claimed in, Mode 1 or Mode 2.
+        let entry;
+        try {
+          entry = await getQueueEntry(buildQueueId(...admissionPayload.fk.split('#'), admissionPayload.dk), claims.sub);
+        } catch (err) {
+          logger.error('Failed to read waiting room entry:', err);
+          throw waitingRoomUnavailable();
+        }
+        if (entry && isAdmissionSuperseded(entry, admissionPayload)) {
+          throw refused('waiting_room', 'This account claimed its admission in another browser', 403, { code: 'ADMISSION_SUPERSEDED' });
         }
 
         logger.info(`Admission validated for ${claims.sub} booking ${facilityKey}/${startDate}`);

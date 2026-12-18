@@ -195,6 +195,24 @@ describe('customers.audience', () => {
   });
 });
 
+describe('waitingRoom', () => {
+  afterEach(() => { delete process.env.REALTIME_STAFF_ADDED_ENABLED; });
+  const { waitingRoom } = TOPICS;
+  const changed = { type: 'changed', id: 'QUEUE#MODE2#global#1#2026-12-17', data: { offering: 'dayuse' } };
+
+  it('sends changes to superadmins only, like the waiting room admin routes', () => {
+    expect(waitingRoom.audience(changed, { superadmin: 'superadmin' })).toBe(true);
+    expect(waitingRoom.audience(changed, { bcparks_1: 'staff' })).toBe(false);
+    expect(waitingRoom.audience(changed, { bcparks_1: 'superadmin' })).toBe(false);
+  });
+
+  it('lets only superadmins subscribe, whatever the staff flag', () => {
+    process.env.REALTIME_STAFF_ADDED_ENABLED = 'true';
+    expect(canSubscribe('waitingRoom', { superadmin: 'superadmin' })).toBe(true);
+    expect(canSubscribe('waitingRoom', { bcparks_1: 'staff' })).toBe(false);
+  });
+});
+
 describe('staff added switched off (REALTIME_STAFF_ADDED_ENABLED not "true")', () => {
   afterEach(() => { delete process.env.REALTIME_STAFF_ADDED_ENABLED; });
 

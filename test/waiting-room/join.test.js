@@ -115,9 +115,44 @@ describe('WaitingRoom JOIN handler', () => {
     expect(db.putQueueEntry).not.toHaveBeenCalled();
   });
 
+  describe('otherSession on an already-joined entry', () => {
+    const joined = {
+      pk: 'QUEUE#golden-ears#camping#standard-sites#2025-06-15',
+      userId: 'test-user-123',
+      status: 'waiting',
+      joinedAt: 1000000,
+    };
+    const joinFromTab = (tabId) => handler(makeEvent({ ...validBody, tabId }), {});
+
+    it.each([
+      ['a live connection from another tab', true, { connectionId: 'c1', tabId: 'tab-B' }],
+      ['a live connection with no stored tab', true, { connectionId: 'c1' }],
+      ['a live connection from the same tab', false, { connectionId: 'c1', tabId: 'tab-A' }],
+      ['no connection', false, {}],
+      ['a disconnected connection from another tab', false, { connectionId: 'c1', tabId: 'tab-B', disconnectedAt: 1 }],
+    ])('with %s is %s', async (_label, expected, fields) => {
+      db.queryEntriesByUserId.mockResolvedValue([{ ...joined, ...fields }]);
+      const result = await joinFromTab('tab-A');
+      expect(result.data.otherSession).toBe(expected);
+    });
+
+    it('counts a malformed tab id as no tab', async () => {
+      db.queryEntriesByUserId.mockResolvedValue([{ ...joined, connectionId: 'c1', tabId: 'tab A' }]);
+      const result = await joinFromTab('tab A');
+      expect(result.data.otherSession).toBe(true);
+    });
+
+    it('is returned on the already-joined path found by the strongly-consistent read', async () => {
+      db.getQueueEntry.mockResolvedValue({ ...joined, connectionId: 'c1', tabId: 'tab-B' });
+      const result = await joinFromTab('tab-A');
+      expect(result.data.otherSession).toBe(true);
+    });
+  });
+
   it('abandons previous queue entry when joining a new queue', async () => {
     const otherQueueEntry = {
       pk: 'QUEUE#other#camping#sites#2025-06-16',
+      facilityKey: 'other#camping#sites',
       userId: 'test-user-123',
       status: 'waiting',
       joinedAt: 1000000,
@@ -127,6 +162,16 @@ describe('WaitingRoom JOIN handler', () => {
     await handler(makeEvent(), {});
     expect(db.abandonQueueEntry).toHaveBeenCalledWith(otherQueueEntry.pk, 'test-user-123');
     expect(db.incrementAbandonedCount).toHaveBeenCalledWith(otherQueueEntry.pk, 1);
+    expect(db.putQueueEntry).toHaveBeenCalled();
+  });
+
+  it("keeps a place held in another offering's queue", async () => {
+    const dayUseEntry = { pk: 'QUEUE#other#camping#sites#2025-06-16', facilityKey: 'other#camping#sites', status: 'waiting' };
+    db.queryEntriesByUserId.mockResolvedValue([dayUseEntry]);
+
+    await handler(makeEvent({ ...validBody, activityType: 'backcountryCamp' }), {});
+
+    expect(db.abandonQueueEntry).not.toHaveBeenCalled();
     expect(db.putQueueEntry).toHaveBeenCalled();
   });
 
@@ -188,6 +233,54 @@ describe('WaitingRoom JOIN handler', () => {
     expect(result.data.queueId).toBe('QUEUE#golden-ears#camping#standard-sites#2025-06-15');
     expect(result.data.openingTime).toBe(validMeta.openingTime);
     expect(result.data.queueStatus).toBe('pre-open');
+  });
+
+  describe('lapsed admission on an existing entry', () => {
+    const NOW = Date.parse('2026-12-17T12:00:00Z');
+    const nowSec = NOW / 1000;
+    const entry = { pk: validMeta.pk, userId: 'test-user-123', joinedAt: 1000000 };
+    beforeEach(() => jest.useFakeTimers({ now: NOW }));
+    afterEach(() => jest.useRealTimers());
+
+    const viaLookup = (e) => db.queryEntriesByUserId.mockResolvedValue([e]);
+    const viaStrongRead = (e) => db.getQueueEntry.mockResolvedValue(e);
+
+    describe.each([
+      ['the user lookup', viaLookup],
+      ['the strongly-consistent read', viaStrongRead],
+    ])('found by %s', (_name, seed) => {
+      it.each(['admitted', 'admitting'])('rejoins at the back for %s past admissionExpiry', async (status) => {
+        seed({ ...entry, status, admissionExpiry: nowSec - 1 });
+        const result = await handler(makeEvent(), {});
+        expect(result.data.status).toBe('waiting');
+        expect(db.putQueueEntry).toHaveBeenCalledWith(expect.objectContaining({ status: 'waiting', joinedAt: nowSec }));
+        expect(db.abandonQueueEntry).not.toHaveBeenCalled();
+      });
+
+      it('treats the exact admissionExpiry second as lapsed', async () => {
+        seed({ ...entry, status: 'admitted', admissionExpiry: nowSec });
+        const result = await handler(makeEvent(), {});
+        expect(result.data.status).toBe('waiting');
+      });
+
+      it('reports admitted before admissionExpiry', async () => {
+        seed({ ...entry, status: 'admitted', admissionExpiry: nowSec + 60 });
+        const result = await handler(makeEvent(), {});
+        expect(result.data.status).toBe('admitted');
+      });
+
+      it('reports admitted when there is no admissionExpiry', async () => {
+        seed({ ...entry, status: 'admitted' });
+        const result = await handler(makeEvent(), {});
+        expect(result.data.status).toBe('admitted');
+      });
+
+      it('reports waiting as waiting', async () => {
+        seed({ ...entry, status: 'waiting' });
+        const result = await handler(makeEvent(), {});
+        expect(result.data.status).toBe('waiting');
+      });
+    });
   });
 
   describe('firstReleaseAt', () => {
@@ -258,6 +351,24 @@ describe('WaitingRoom JOIN handler', () => {
         pk: pointedQueueId, facilityKey: 'MODE2#global#1', dateKey: '2026-03-05',
       }));
       expect(db.incrementQueueTotalEntries).toHaveBeenCalledWith(pointedQueueId);
+      expect(db.getActiveMode2QueueId).toHaveBeenCalledWith('dayuse');
+    });
+
+    it("joins backcountry's queue through backcountry's pointer", async () => {
+      const bcQueueId = 'QUEUE#MODE2#backcountry#1#2026-03-05';
+      db.getActiveMode2QueueId.mockImplementation(async off => (off === 'backcountry' ? bcQueueId : pointedQueueId));
+      db.getQueueMeta.mockResolvedValue({ ...mode2Meta, pk: bcQueueId, facilityKey: 'MODE2#backcountry#1' });
+
+      const result = await handler(makeEvent({ ...mode2Body, activityType: 'backcountry' }), {});
+
+      expect(result.data.queueId).toBe(bcQueueId);
+      expect(db.putQueueEntry).toHaveBeenCalledWith(expect.objectContaining({ pk: bcQueueId, facilityKey: 'MODE2#backcountry#1' }));
+    });
+
+    it('refuses a Mode 2 join for an activityType with no Mode 2', async () => {
+      const result = await handler(makeEvent({ ...mode2Body, activityType: 'dayuse' }), {});
+      expect(result.status).toBe(400);
+      expect(db.getActiveMode2QueueId).not.toHaveBeenCalled();
     });
 
     it('returns 404 when Mode 2 is not active', async () => {

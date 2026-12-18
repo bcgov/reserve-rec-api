@@ -1852,8 +1852,11 @@ async function generateEmailParams(booking) {
     // gates the "View booking" and "Cancel booking" buttons on these being
     // truthy; we leave them null if PUBLIC_FRONTEND_DOMAIN isn't configured
     // so the buttons simply don't render rather than pointing to garbage.
+    // The setting names the day-use app (host/dayuse); backcountry bookings link to its sibling app.
     const publicDomain = process.env.PUBLIC_FRONTEND_DOMAIN
-      ? `https://${process.env.PUBLIC_FRONTEND_DOMAIN}`.replace(/^https:\/\/https:\/\//, "https://")
+      ? `https://${process.env.PUBLIC_FRONTEND_DOMAIN}`
+        .replace(/^https:\/\/https:\/\//, "https://")
+        .replace(/\/dayuse\/?$/, booking.activityType === "backcountryCamp" ? "/backcountry" : "/dayuse")
       : null;
     const accountBookingUrl = publicDomain
       ? `${publicDomain}/account/bookings/${booking.bookingId}`
