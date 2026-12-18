@@ -25,6 +25,7 @@ const {
 } = require('../utils/dynamodb');
 const { accountStatus } = require('/opt/accountStatus');
 const { MODE2_COLLECTION_ID, facilityScope } = require('../utils/offerings');
+const { parseTabId, isOtherSession } = require('../utils/session');
 
 const MAX_ENTRIES_PER_IP = parseInt(process.env.MAX_ENTRIES_PER_IP || '4', 10);
 const TTL_BUFFER_HOURS = 25; // Entry TTL: queue openingTime + 25h (covers post-close cleanup)
@@ -138,6 +139,7 @@ exports.handler = async (event, context) => {
         queueId,
         status: currentEntry.status,
         joinedAt: currentEntry.joinedAt,
+        otherSession: isOtherSession(currentEntry, parseTabId(body.tabId)),
         openingTime: queueMeta.openingTime,
         queueStatus: queueMeta.queueStatus,
         ...mode2Extras,
@@ -204,6 +206,7 @@ exports.handler = async (event, context) => {
         queueId,
         status: existingEntry.status,
         joinedAt: existingEntry.joinedAt,
+        otherSession: isOtherSession(existingEntry, parseTabId(body.tabId)),
         openingTime: queueMeta.openingTime,
         queueStatus: queueMeta.queueStatus,
         ...mode2Extras,

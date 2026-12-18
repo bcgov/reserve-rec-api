@@ -115,6 +115,40 @@ describe('WaitingRoom JOIN handler', () => {
     expect(db.putQueueEntry).not.toHaveBeenCalled();
   });
 
+  describe('otherSession on an already-joined entry', () => {
+    const joined = {
+      pk: 'QUEUE#golden-ears#camping#standard-sites#2025-06-15',
+      userId: 'test-user-123',
+      status: 'waiting',
+      joinedAt: 1000000,
+    };
+    const joinFromTab = (tabId) => handler(makeEvent({ ...validBody, tabId }), {});
+
+    it.each([
+      ['a live connection from another tab', true, { connectionId: 'c1', tabId: 'tab-B' }],
+      ['a live connection with no stored tab', true, { connectionId: 'c1' }],
+      ['a live connection from the same tab', false, { connectionId: 'c1', tabId: 'tab-A' }],
+      ['no connection', false, {}],
+      ['a disconnected connection from another tab', false, { connectionId: 'c1', tabId: 'tab-B', disconnectedAt: 1 }],
+    ])('with %s is %s', async (_label, expected, fields) => {
+      db.queryEntriesByUserId.mockResolvedValue([{ ...joined, ...fields }]);
+      const result = await joinFromTab('tab-A');
+      expect(result.data.otherSession).toBe(expected);
+    });
+
+    it('counts a malformed tab id as no tab', async () => {
+      db.queryEntriesByUserId.mockResolvedValue([{ ...joined, connectionId: 'c1', tabId: 'tab A' }]);
+      const result = await joinFromTab('tab A');
+      expect(result.data.otherSession).toBe(true);
+    });
+
+    it('is returned on the already-joined path found by the strongly-consistent read', async () => {
+      db.getQueueEntry.mockResolvedValue({ ...joined, connectionId: 'c1', tabId: 'tab-B' });
+      const result = await joinFromTab('tab-A');
+      expect(result.data.otherSession).toBe(true);
+    });
+  });
+
   it('abandons previous queue entry when joining a new queue', async () => {
     const otherQueueEntry = {
       pk: 'QUEUE#other#camping#sites#2025-06-16',

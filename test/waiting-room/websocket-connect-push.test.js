@@ -15,10 +15,14 @@ const db = require('../../src/handlers/waiting-room/utils/dynamodb');
 const { handler } = require('../../src/handlers/waiting-room/websocket/connect');
 
 const queueId = 'QUEUE#bcparks_7#dayuse#1#2026-07-01';
-const connect = () => ({ requestContext: { connectionId: 'conn-new', authorizer: { userId: 'sub-1', queueId } } });
-const commands = () => mockWsSend.mock.calls.map(([cmd]) => cmd.constructor.name);
+const connect = (query) => ({
+  requestContext: { connectionId: 'conn-new', authorizer: { userId: 'sub-1', queueId } },
+  ...(query && { queryStringParameters: query }),
+});
+const sentTo = () => mockWsSend.mock.calls.map(([cmd]) => [cmd.constructor.name, cmd.input.ConnectionId]);
+const postedData = (i) => JSON.parse(Buffer.from(mockWsSend.mock.calls[i][0].input.Data).toString());
 
-describe('WebSocket $connect pushes to an admitted user', () => {
+describe('WebSocket $connect replaces an earlier session', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     process.env.WEBSOCKET_MANAGEMENT_ENDPOINT = 'https://ws.example.com/api';
@@ -26,39 +30,40 @@ describe('WebSocket $connect pushes to an admitted user', () => {
   });
   afterEach(() => delete process.env.WEBSOCKET_MANAGEMENT_ENDPOINT);
 
-  it('re-sends the admitted message on the new connection after storing it', async () => {
-    db.getQueueEntry.mockResolvedValue({ status: 'admitted' });
+  it('tells the old connection it was replaced, then closes it', async () => {
+    db.getQueueEntry.mockResolvedValue({ status: 'waiting', connectionId: 'conn-old' });
 
-    const res = await handler(connect());
-
-    expect(res).toEqual({ statusCode: 200 });
-    expect(db.setConnectionId).toHaveBeenCalledWith(queueId, 'sub-1', 'conn-new');
-    expect(commands()).toEqual(['PostToConnectionCommand']);
-    const { input } = mockWsSend.mock.calls[0][0];
-    expect(input.ConnectionId).toBe('conn-new');
-    expect(JSON.parse(Buffer.from(input.Data).toString())).toEqual({ type: 'admitted' });
-  });
-
-  it('drops the old connection before pushing to the new one', async () => {
-    db.getQueueEntry.mockResolvedValue({ status: 'admitted', connectionId: 'conn-old' });
-    await handler(connect());
-    expect(commands()).toEqual(['DeleteConnectionCommand', 'PostToConnectionCommand']);
-    expect(mockWsSend.mock.calls[0][0].input).toEqual({ ConnectionId: 'conn-old' });
-  });
-
-  it('still connects when the push fails', async () => {
-    db.getQueueEntry.mockResolvedValue({ status: 'admitted' });
-    mockWsSend.mockRejectedValueOnce(new Error('GoneException'));
     expect(await handler(connect())).toEqual({ statusCode: 200 });
+
+    expect(sentTo()).toEqual([['PostToConnectionCommand', 'conn-old'], ['DeleteConnectionCommand', 'conn-old']]);
+    expect(postedData(0)).toEqual({ type: 'sessionReplaced' });
+    expect(db.setConnectionId).toHaveBeenCalledWith(queueId, 'sub-1', 'conn-new', null);
   });
 
-  it('does not push to a user still waiting, or without a management endpoint', async () => {
-    db.getQueueEntry.mockResolvedValue({ status: 'waiting' });
-    await handler(connect());
-    delete process.env.WEBSOCKET_MANAGEMENT_ENDPOINT;
+  it('still closes the old connection when it is already gone', async () => {
+    db.getQueueEntry.mockResolvedValue({ status: 'waiting', connectionId: 'conn-old' });
+    mockWsSend.mockRejectedValueOnce(Object.assign(new Error('gone'), { name: 'GoneException' }));
+
+    expect(await handler(connect())).toEqual({ statusCode: 200 });
+    expect(sentTo()).toEqual([['PostToConnectionCommand', 'conn-old'], ['DeleteConnectionCommand', 'conn-old']]);
+  });
+
+  it('sends nothing to an admitted user on its new connection', async () => {
     db.getQueueEntry.mockResolvedValue({ status: 'admitted' });
-    await handler(connect());
+    expect(await handler(connect())).toEqual({ statusCode: 200 });
     expect(mockWsSend).not.toHaveBeenCalled();
+  });
+
+  it("stores the client's tab id with the connection", async () => {
+    db.getQueueEntry.mockResolvedValue({ status: 'waiting' });
+    await handler(connect({ token: 't', queueId, tab: 'tab-A1' }));
+    expect(db.setConnectionId).toHaveBeenCalledWith(queueId, 'sub-1', 'conn-new', 'tab-A1');
+  });
+
+  it('stores no tab id when the one sent is malformed', async () => {
+    db.getQueueEntry.mockResolvedValue({ status: 'waiting' });
+    await handler(connect({ tab: 'tab#1' }));
+    expect(db.setConnectionId).toHaveBeenCalledWith(queueId, 'sub-1', 'conn-new', null);
   });
 
   it('returns 500 when the connection record cannot be written', async () => {
