@@ -49,7 +49,7 @@ jest.mock('/opt/dynamodb', () => {
 });
 
 process.env.ADMIN_REALTIME_TABLE_NAME = 'AdminRealtimeTable';
-process.env.WEBSOCKET_MANAGEMENT_ENDPOINT = 'https://abc.execute-api.ca-central-1.amazonaws.com/ws';
+process.env.ADMIN_REALTIME_MANAGEMENT_ENDPOINT = 'https://abc.execute-api.ca-central-1.amazonaws.com/ws';
 process.env.REALTIME_SOURCES = JSON.stringify({ TxTable: 'transactional' });
 const streamArn = (table) => `arn:aws:dynamodb:ca-central-1:123456789012:table/${table}/stream/2026-10-01T00:00:00.000`;
 
@@ -122,7 +122,7 @@ describe('publisher', () => {
       at: 1760000000000,
       data: { givenName: 'Ada', familyName: 'L', email: 'ada@example.com', mobilePhone: '+12505550100', createdAt: user.createdAt },
     });
-    expect(ApiGatewayManagementApiClient).toHaveBeenCalledWith({ endpoint: process.env.WEBSOCKET_MANAGEMENT_ENDPOINT });
+    expect(ApiGatewayManagementApiClient).toHaveBeenCalledWith({ endpoint: process.env.ADMIN_REALTIME_MANAGEMENT_ENDPOINT });
     expect(logger.info).toHaveBeenCalledWith('event=realtime_message_sent', expect.objectContaining({ connectionId: 'super', type: 'created' }));
   });
 

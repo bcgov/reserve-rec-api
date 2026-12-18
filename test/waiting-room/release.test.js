@@ -1,8 +1,10 @@
 'use strict';
 
 jest.mock('/opt/base', () => ({
-  logger: { info: jest.fn(), error: jest.fn(), warn: jest.fn() },
+  logger: { info: jest.fn(), error: jest.fn(), warn: jest.fn(), debug: jest.fn() },
 }));
+
+jest.mock('../../src/handlers/admin-realtime/publish', () => ({ publish: jest.fn() }));
 
 jest.mock('../../src/handlers/waiting-room/utils/dynamodb', () => ({
   getQueueMeta: jest.fn(),
@@ -36,6 +38,7 @@ jest.mock('@aws-sdk/client-apigatewaymanagementapi', () => ({
 
 const { handler } = require('../../src/handlers/waiting-room/release/handler');
 const db = require('../../src/handlers/waiting-room/utils/dynamodb');
+const { publish } = require('../../src/handlers/admin-realtime/publish');
 const { mockWebSocket } = require('./helpers/mockWebSocket');
 
 const queueId = 'QUEUE#golden-ears#camping#standard-sites#2025-06-15';
@@ -172,7 +175,52 @@ describe('WaitingRoom RELEASE handler', () => {
     expect(result.status).toBe('skipped');
     expect(result.reason).toBe('ceiling-race');
   });
+
+  describe('admin realtime feed', () => {
+    withAdminFeed();
+
+    it('tells admin pages after admitting users', async () => {
+      db.queryQueueEntries.mockResolvedValueOnce([]).mockResolvedValueOnce([makeWaitingEntry(0)]);
+      await handler({ queueId });
+      expect(publish.mock.calls).toEqual([['waitingRoom', { type: 'changed', id: queueId, data: { offering: 'dayuse' } }]]);
+    });
+
+    it('tells admin pages after closing the queue', async () => {
+      await handler({ queueId });
+      expect(publish).toHaveBeenCalledWith('waitingRoom', expect.objectContaining({ id: queueId }));
+    });
+
+    it('sends nothing when every admission was reverted', async () => {
+      const { ApiGatewayManagementApiClient } = require('@aws-sdk/client-apigatewaymanagementapi');
+      ApiGatewayManagementApiClient.mockImplementationOnce(() => ({
+        send: jest.fn().mockRejectedValue({ name: 'GoneException', $metadata: { httpStatusCode: 410 } }),
+      }));
+      db.queryQueueEntries.mockResolvedValueOnce([]).mockResolvedValueOnce([makeWaitingEntry(0)]);
+      const result = await handler({ queueId });
+      expect(result).toMatchObject({ status: 'released', admitted: 0 });
+      expect(publish).not.toHaveBeenCalled();
+    });
+
+    it('sends nothing at the ceiling', async () => {
+      db.queryQueueEntries.mockResolvedValueOnce(Array.from({ length: 100 }, () => ({ status: 'admitted', admissionExpiry: now + 900 })));
+      expect((await handler({ queueId })).status).toBe('ceiling-reached');
+      expect(publish).not.toHaveBeenCalled();
+    });
+  });
 });
+
+// Admin realtime env set, publish answering, for the tests that check what admin pages are told.
+function withAdminFeed() {
+  beforeEach(() => {
+    process.env.ADMIN_REALTIME_TABLE_NAME = 'AdminRealtimeTable';
+    process.env.ADMIN_REALTIME_MANAGEMENT_ENDPOINT = 'https://admin-ws.example.com/ws';
+    publish.mockResolvedValue({ sent: 1, failed: 0, gone: 0, expired: 0 });
+  });
+  afterEach(() => {
+    delete process.env.ADMIN_REALTIME_TABLE_NAME;
+    delete process.env.ADMIN_REALTIME_MANAGEMENT_ENDPOINT;
+  });
+}
 
 // ── MODE2 release path ────────────────────────────────────────────────────────
 
@@ -497,5 +545,30 @@ describe('WaitingRoom RELEASE handler — MODE2 path', () => {
     const result = await handler({ queueId: mode2QueueId });
     expect(result.status).toBe('released');
     expect(db.updateQueueMetaStatus).not.toHaveBeenCalled();
+  });
+
+  describe('admin realtime feed', () => {
+    withAdminFeed();
+
+    it("tells admin pages after a release, naming the queue's offering", async () => {
+      const bcQueueId = 'QUEUE#MODE2#backcountry#1#2026-03-04';
+      db.getQueueMeta.mockResolvedValue({ ...mode2Meta, pk: bcQueueId, facilityKey: 'MODE2#backcountry#1' });
+      db.queryQueueEntries.mockResolvedValue([makeMode2Entry(0)]);
+      await handler({ queueId: bcQueueId });
+      expect(publish.mock.calls).toEqual([['waitingRoom', { type: 'changed', id: bcQueueId, data: { offering: 'backcountry' } }]]);
+    });
+
+    it.each([
+      ['too-soon', () => db.getQueueMeta.mockResolvedValue({ ...mode2Meta, lastReleasedAt: now - 60 })],
+      ['empty', () => {}],
+      ['skipped', () => {
+        db.queryQueueEntries.mockResolvedValue([makeMode2Entry(0)]);
+        db.claimMode2Release.mockResolvedValue(false);
+      }],
+    ])('sends nothing when the release is %s', async (status, arrange) => {
+      arrange();
+      expect((await handler({ queueId: mode2QueueId })).status).toBe(status);
+      expect(publish).not.toHaveBeenCalled();
+    });
   });
 });

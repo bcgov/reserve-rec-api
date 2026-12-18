@@ -94,6 +94,15 @@ describe('Mode 2 runs and schedules per offering', () => {
     expect((await db.listMode2Schedules()).map(s => s.scheduleId)).toEqual(['a', 'b']);
     expect((await db.listMode2Schedules('backcountry')).map(s => s.scheduleId)).toEqual(['c']);
   });
+
+  it('returns the deleted schedule, so its offering is known, or null when there was none', async () => {
+    mockSend.mockResolvedValueOnce({ Attributes: marshall({ pk: 'MODE2SCHEDULE', sk: 'c', scheduleId: 'c', offering: 'backcountry' }) });
+    await expect(db.deleteMode2Schedule('c')).resolves.toEqual({ scheduleId: 'c', offering: 'backcountry' });
+    expect(sent(0).input.ReturnValues).toBe('ALL_OLD');
+
+    mockSend.mockRejectedValueOnce(ccf());
+    await expect(db.deleteMode2Schedule('gone')).resolves.toBeNull();
+  });
 });
 
 describe('getActiveMode2Meta', () => {
