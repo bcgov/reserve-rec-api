@@ -10,6 +10,7 @@ const {
   requestIdentity,
   meetsTier,
   redactEvent,
+  logger,
 } = require('../src/layers/base/base');
 
 describe('Base Layer Tests', () => {
@@ -374,6 +375,20 @@ describe('Base Layer Tests', () => {
     it('sets clientIp to null when the header is absent', () => {
       const event = { requestContext: {} };
       expect(requestIdentity(event).clientIp).toBeNull();
+    });
+  });
+
+  describe('logger', () => {
+    const render = (message, ...splat) => logger.format.transform({
+      level: 'info', message, [Symbol.for('level')]: 'info', [Symbol.for('splat')]: splat,
+    })[Symbol.for('message')];
+
+    it('keeps a string second argument', () => {
+      expect(render('event:', '{"a":1}')).toMatch(/\[INFO\]: event: \{"a":1\}$/);
+    });
+
+    it('does not append an object argument, which winston merges as metadata', () => {
+      expect(render('failed', { id: 'c' })).toMatch(/\[INFO\]: failed$/);
     });
   });
 });

@@ -202,6 +202,31 @@ describe('Heartbeat handler', () => {
     expect(storedExpiry()).toBe(NOW + 900);
   });
 
+  it("reads, refreshes and clears a backcountry queue's admission under backcountry's cookie", async () => {
+    const bcQueueId = 'QUEUE#park#backcountryCamp#1#2025-06-15';
+    const bcEntry = { ...admittedEntry, pk: bcQueueId, facilityKey: 'park#backcountryCamp#1' };
+    getRequestClaimsFromEvent.mockReturnValue({ sub: 'user-sub-123' });
+    token.parseAdmissionCookie.mockReturnValue('valid-token');
+    token.validateToken.mockReturnValue({ ...validPayload, fk: bcEntry.facilityKey });
+    db.getQueueEntry.mockResolvedValue(bcEntry);
+    db.updateQueueEntryStatus.mockResolvedValue(true);
+    const event = makeEvent({ body: JSON.stringify({ queueId: bcQueueId }) });
+
+    const result = await handler(event);
+    expect(token.parseAdmissionCookie).toHaveBeenCalledWith('bcparks-admission=valid-token', 'backcountry');
+    expect(result.headers['Set-Cookie']).toMatch(/^bcparks-admission-backcountry=/);
+
+    token.validateToken.mockReturnValue(null);
+    expect((await handler(event)).headers['Set-Cookie']).toMatch(/^bcparks-admission-backcountry=;.*Max-Age=0/);
+  });
+
+  it("reads day use's cookie for a day-use queue", async () => {
+    getRequestClaimsFromEvent.mockReturnValue({ sub: 'user-sub-123' });
+    token.parseAdmissionCookie.mockReturnValue(null);
+    await handler(makeEvent());
+    expect(token.parseAdmissionCookie).toHaveBeenCalledWith('bcparks-admission=valid-token', 'dayuse');
+  });
+
   it('returns 403 EXPIRED when concurrent update fails (conditional check failed)', async () => {
     getRequestClaimsFromEvent.mockReturnValue({ sub: 'user-sub-123' });
     token.parseAdmissionCookie.mockReturnValue('valid-token');
