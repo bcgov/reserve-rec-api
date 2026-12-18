@@ -299,8 +299,7 @@ async function claimMode2Release(queueId, readLastReleasedAt, now) {
   }
 }
 
-// ─── Mode 2 schedules (pk=MODE2SCHEDULE, sk=<id>) and runs (pk=the offering's mode2RunPk, sk=<local date>) ───
-// Neither has sk=META or an ENTRY# sk, so the queue and entry scans skip them.
+// ─── Mode 2 schedules (pk=MODE2SCHEDULE) and runs (pk=mode2RunPk, sk=<local date>): no sk=META or ENTRY#, so scans skip them ───
 // A schedule without `offering` is day use's.
 
 const MODE2_SCHEDULE_PK = 'MODE2SCHEDULE';
@@ -509,9 +508,8 @@ async function abandonQueueEntry(queueId, userId) {
 }
 
 /**
- * Sets disconnectedAt on a Queue Entry (called by WebSocket disconnect handler).
- * Only while the entry still holds this connection: a late $disconnect from a replaced
- * socket must not mark a connected user as gone. Returns false when it did nothing.
+ * Sets disconnectedAt only while the entry still holds this connection, so a late $disconnect
+ * from a replaced socket cannot mark a connected user as gone. Returns false when it did nothing.
  */
 async function setDisconnectedAt(queueId, userId, connectionId) {
   try {
