@@ -232,8 +232,16 @@ describe('GET /reports/daily-passes with facilityKeys (#683)', () => {
       'product::bcparks_7::backcountry::2': [{ sk: 'p1' }],
       'booking::bcparks_7::dayuse::1::p1': [at('GOLD', [GOLD]), at('ALOUETTE', [ALOUETTE]), at('NO-KEYS')],
       'booking::bcparks_7::backcountry::2::p1': [at('BACKCOUNTRY', [GOLD])],
+      // Gold Creek is the activity's first linked facility.
+      'rel::activity::bcparks_7::dayuse::1': [link(GOLD_CREEK, DAYUSE_1), link(ALOUETTE_FACILITY, DAYUSE_1)],
+      'facility::bcparks_7': [{ sk: 'trail::9', displayName: 'Gold Creek' }, { sk: 'trail::10', displayName: 'Alouette' }],
     });
   });
+  const SCOPED_COLUMNS = [
+    'accountName', 'emailAddress', 'licensePlate', 'reservationNumber', 'transactionStatus', 'park', 'facility',
+    'arrivalDate', 'passType', 'vehiclePassReservedCount', 'vehiclePassCancelledCount', 'trailPassesReservedCount',
+    'trailPassesCancelledCount',
+  ];
   const run = (qs, [permissions, roleFields]) => handler(event({ arrivalDate: '2026-07-01', ...qs }, permissions, roleFields), {});
   const ids = (res) => body(res).data.items.map((row) => row.reservationNumber);
 
@@ -243,7 +251,38 @@ describe('GET /reports/daily-passes with facilityKeys (#683)', () => {
     expect(ids(res)).toEqual(['GOLD']);
     const row = body(res).data.items[0];
     expect(row).toMatchObject({ accountName: 'Ada Lovelace', emailAddress: 'ada@example.com', licensePlate: 'ABC123', park: 'Golden Ears (bcparks_7)' });
-    ['phoneNumber', 'streetAddress', 'provinceTerritory', 'country', 'postalCode'].forEach((field) => expect(row).not.toHaveProperty(field));
+    // Exact column set, so a new report column fails here instead of reaching Park Staff.
+    expect(Object.keys(row)).toEqual(SCOPED_COLUMNS);
+  });
+
+  it('labels rows with the requested facility, not the activity\'s first one', async () => {
+    const res = await run({ facilityKeys: ALOUETTE }, parkStaff([ALOUETTE]));
+    expect(ids(res)).toEqual(['ALOUETTE']);
+    expect(body(res).data.items[0].facility).toBe('Alouette');
+  });
+
+  it('labels each row with its own facility when two facilities share an activity', async () => {
+    const res = await run({ facilityKeys: `${GOLD},${ALOUETTE}` }, parkStaff([GOLD, ALOUETTE]));
+    expect(body(res).data.items.map((row) => [row.reservationNumber, row.facility]))
+      .toEqual([['GOLD', 'Gold Creek'], ['ALOUETTE', 'Alouette']]);
+  });
+
+  it('echoes the requested facilityKeys back', async () => {
+    const res = await run({ facilityKeys: `${GOLD},${ALOUETTE}` }, parkStaff([GOLD, ALOUETTE]));
+    expect(body(res).data).toMatchObject({ facilityKeys: [GOLD, ALOUETTE], arrivalDate: '2026-07-01' });
+    expect(body(res).data).not.toHaveProperty('collectionId');
+  });
+
+  it('echoes facilityKeys on an empty report too', async () => {
+    const res = await run({ facilityKeys: JOFFRE }, hqAdmin);
+    expect(body(res).data).toEqual({ items: [], count: 0, facilityKeys: [JOFFRE], arrivalDate: '2026-07-01' });
+  });
+
+  it('asks runQuery for every page of activities, products and bookings', async () => {
+    await run({ collectionId: 'bcparks_7' }, hqAdmin);
+    const reads = mockRunQuery.mock.calls.filter(([q]) => /^(activity|product|booking)::/.test(q.ExpressionAttributeValues[':pk']?.S));
+    expect(reads.length).toBeGreaterThan(0);
+    reads.forEach((call) => expect(call[3]).toBe(false));
   });
 
   it.each([
@@ -278,10 +317,61 @@ describe('GET /reports/daily-passes with facilityKeys (#683)', () => {
     expect((await run({ collectionId: 'bcparks_7' }, limited)).statusCode).toBe(403);
   });
 
-  it('gives HQ Admin every booking on the facility\'s day-use activities with all fields', async () => {
+  it('gives HQ Admin only the requested facility\'s bookings, with all fields', async () => {
     const res = await run({ facilityKeys: GOLD }, hqAdmin);
-    expect(ids(res)).toEqual(['GOLD', 'ALOUETTE', 'NO-KEYS']);
-    expect(body(res).data.items[0].phoneNumber).toBe('250-555-0100');
+    expect(ids(res)).toEqual(['GOLD']);
+    expect(body(res).data.items[0]).toMatchObject({ phoneNumber: '250-555-0100', facility: 'Gold Creek' });
+  });
+
+  it('looks up the activity\'s facility once per activity and each facility name once, not per booking', async () => {
+    useTables({
+      'activity::bcparks_7': [{ sk: 'dayuse::1', activityType: 'dayuse', activityId: '1' }],
+      'rel::activity::bcparks_7::dayuse::1': [link(GOLD_CREEK, DAYUSE_1)],
+      'product::bcparks_7::dayuse::1': [{ sk: 'p1' }],
+      'rel::facility::bcparks_7::trail::9': [link(GOLD_CREEK, DAYUSE_1)],
+      'booking::bcparks_7::dayuse::1::p1': [at('A', [GOLD]), at('B', [GOLD]), at('C'), at('D', [ALOUETTE])],
+      'facility::bcparks_7': [{ sk: 'trail::9', displayName: 'Gold Creek' }],
+    });
+    const byPark = await run({ collectionId: 'bcparks_7' }, hqAdmin);
+    expect(body(byPark).data.count).toBe(4);
+    const count = (prefix) => mockRunQuery.mock.calls.filter(([q]) =>
+      (q.ExpressionAttributeValues[':gsipk'] ?? q.ExpressionAttributeValues[':pk'])?.S.startsWith(prefix)).length;
+    expect(count('rel::activity::')).toBe(1);
+    expect(count('facility::')).toBe(1);
+
+    mockRunQuery.mockClear();
+    const byFacility = await run({ facilityKeys: GOLD }, hqAdmin);
+    expect(ids(byFacility)).toEqual(['A', 'B']);
+    expect(count('rel::activity::')).toBe(0);
+    expect(count('facility::')).toBe(1);
+  });
+
+  it('gives HQ Admin keyless bookings only when asking by park', async () => {
+    useTables({
+      'activity::bcparks_7': [{ sk: 'dayuse::1', activityType: 'dayuse', activityId: '1' }],
+      'rel::activity::bcparks_7::dayuse::1': [link(GOLD_CREEK, DAYUSE_1)],
+      'product::bcparks_7::dayuse::1': [{ sk: 'p1' }],
+      'booking::bcparks_7::dayuse::1::p1': [at('GOLD', [GOLD]), at('NO-KEYS')],
+      'facility::bcparks_7': [{ sk: 'trail::9', displayName: 'Gold Creek' }],
+    });
+    const res = await run({ collectionId: 'bcparks_7' }, hqAdmin);
+    expect(ids(res)).toEqual(['GOLD', 'NO-KEYS']);
+    expect(body(res).data.items[1].facility).toBe('Gold Creek');
+  });
+
+  it('gives a legacy staff record the scoped report by facility and the full one by park, on purpose', async () => {
+    const legacyStaff = [staff('bcparks_7')];
+    const byFacility = await run({ facilityKeys: GOLD }, legacyStaff);
+    expect(ids(byFacility)).toEqual(['GOLD']);
+    expect(Object.keys(body(byFacility).data.items[0])).toEqual(SCOPED_COLUMNS);
+    useTables({
+      'activity::bcparks_7': [{ sk: 'dayuse::1', activityType: 'dayuse', activityId: '1' }],
+      'product::bcparks_7::dayuse::1': [{ sk: 'p1' }],
+      'booking::bcparks_7::dayuse::1::p1': [at('GOLD', [GOLD])],
+    });
+    const byPark = await run({ collectionId: 'bcparks_7' }, legacyStaff);
+    expect(byPark.statusCode).toBe(200);
+    expect(body(byPark).data.items[0]).toHaveProperty('phoneNumber', '250-555-0100');
   });
 
   it('lists each booking once when two requested facilities share an activity', async () => {

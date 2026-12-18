@@ -9,17 +9,21 @@
  *     Park Staff and Park Operator must send these, all in their scope (#683).
  *   - collectionId: Park identifier (e.g., "bcparks_123"), required without facilityKeys
  *   - arrivalDate (required): Date in YYYY-MM-DD format
- *   - facilityId (optional): Filter by specific activity/facility ID
  */
 
 const {
   requestIdentity, logger, sendResponse, handleCORS, Exception, checkAuthContext, checkRequestedFacilityKeys, permittedFacilityKeys,
 } = require("/opt/base");
 const { runQuery, getOne, TRANSACTIONAL_DATA_TABLE_NAME, REFERENCE_DATA_TABLE_NAME } = require("/opt/dynamodb");
-const { getActivityFacilityLinks, getRelationshipsByPk } = require("../../../common/relationship-utils");
+const { getActivityFacilityLinks, getFacilityActivityLinks } = require("../../../common/relationship-utils");
 
-// Fields search doesn't return to scoped callers; dropped until bcgov/reserve-rec-admin#501 sets the list.
-const HIDDEN_FROM_SCOPED = ['phoneNumber', 'streetAddress', 'provinceTerritory', 'country', 'postalCode'];
+// Columns scoped callers get. No phone or address, matching search, until bcgov/reserve-rec-admin#501 sets the list.
+// A new column in formatBookingForReport stays hidden from them until it is added here.
+const SCOPED_COLUMNS = [
+  'accountName', 'emailAddress', 'licensePlate', 'reservationNumber', 'transactionStatus', 'park', 'facility',
+  'arrivalDate', 'passType', 'vehiclePassReservedCount', 'vehiclePassCancelledCount', 'trailPassesReservedCount',
+  'trailPassesCancelledCount',
+];
 
 exports.handler = async (event, context) => {
   logger.info("Daily Passes Report GET:", requestIdentity(event));
@@ -30,7 +34,7 @@ exports.handler = async (event, context) => {
   try {
     // Extract and validate query params
     const params = event?.queryStringParameters || {};
-    const { collectionId, facilityId, arrivalDate } = params;
+    const { collectionId, arrivalDate } = params;
     const facilityKeys = params.facilityKeys ? params.facilityKeys.split(',').map((key) => key.trim()) : null;
 
     // Without the superadmin permission value, the report is limited to the requested facilities.
@@ -58,13 +62,14 @@ exports.handler = async (event, context) => {
     // Fetch day-use activities for the facilities, or for this collection
     const activities = facilityKeys
       ? await fetchFacilityDayUseActivities(facilityKeys)
-      : (await fetchDayUseActivities(collectionId, facilityId)).map((activity) => ({ ...activity, collectionId }));
+      : (await fetchDayUseActivities(collectionId)).map((activity) => ({ ...activity, collectionId }));
 
     if (!activities.length) {
       return sendResponse(200, {
         items: [],
         count: 0,
         collectionId,
+        ...(facilityKeys && { facilityKeys }),
         arrivalDate
       }, "Success", null, context);
     }
@@ -72,6 +77,7 @@ exports.handler = async (event, context) => {
     // Fetch bookings for each activity on the given date
     const allBookings = [];
     const parkNames = new Map();
+    const facilityNames = new Map();
     for (const activity of activities) {
       const activityCollectionId = activity.collectionId;
       if (!parkNames.has(activityCollectionId)) {
@@ -90,18 +96,23 @@ exports.handler = async (event, context) => {
         );
         activityBookings.push(...productBookings);
       }
-      const bookings = scoped
+      // A facility request means the same for every role: only bookings at those facilities.
+      // Keyless bookings show up only when asking by park.
+      const bookings = facilityKeys
         ? activityBookings.filter((booking) => booking.facilityKeys?.some((key) => facilityKeys.includes(key)))
         : activityBookings;
 
-      // Resolve facility display name from the activity's linked facilities
-      const facilityDisplayName = await resolveFacilityDisplayName(activityCollectionId, activity);
-
-      // Add facility display name and park name to each booking
-      bookings.forEach(booking => {
-        booking._facilityDisplayName = facilityDisplayName;
+      // Label with the requested facility the booking matched; by park, with the activity's linked facility.
+      const activityFacilityName = facilityKeys || !bookings.length
+        ? ''
+        : await resolveActivityFacilityDisplayName(facilityNames, activityCollectionId, activity);
+      for (const booking of bookings) {
+        const matchedKey = facilityKeys && booking.facilityKeys.find((key) => facilityKeys.includes(key));
+        booking._facilityDisplayName = matchedKey
+          ? await resolveFacilityDisplayName(facilityNames, ...facilityKeyToPkSk(matchedKey))
+          : activityFacilityName;
         booking._parkName = parkNames.get(activityCollectionId);
-      });
+      }
 
       allBookings.push(...bookings);
     }
@@ -109,14 +120,14 @@ exports.handler = async (event, context) => {
     // Format response with all CSV fields
     const formattedBookings = allBookings.map((booking) => {
       const row = formatBookingForReport(booking, booking._parkName);
-      if (scoped) HIDDEN_FROM_SCOPED.forEach((field) => delete row[field]);
-      return row;
+      return scoped ? Object.fromEntries(SCOPED_COLUMNS.map((column) => [column, row[column]])) : row;
     });
 
     return sendResponse(200, {
       items: formattedBookings,
       count: formattedBookings.length,
       collectionId,
+      ...(facilityKeys && { facilityKeys }),
       arrivalDate
     }, "Success", null, context);
 
@@ -138,12 +149,11 @@ exports.handler = async (event, context) => {
 async function fetchFacilityDayUseActivities(facilityKeys) {
   const activities = new Map();
   for (const facilityKey of facilityKeys) {
-    const res = await getRelationshipsByPk(`rel::facility::${facilityKey}`, "activity", { paginated: false });
-    for (const { pk2, sk2 } of res?.items || []) {
-      const [activityType, activityId] = sk2?.split("::") || [];
+    for (const { pk, sk } of await getFacilityActivityLinks(facilityKey)) {
+      const [activityType, activityId] = sk.split("::");
       if (activityType !== "dayuse") continue;
-      const collectionId = pk2.slice("activity::".length);
-      activities.set(`${pk2}::${sk2}`, { collectionId, activityType, activityId });
+      const collectionId = pk.slice("activity::".length);
+      activities.set(`${pk}::${sk}`, { collectionId, activityType, activityId });
     }
   }
   return [...activities.values()];
@@ -161,7 +171,7 @@ async function fetchProductsForActivity(collectionId, activityType, activityId) 
         ":pk": { S: `product::${collectionId}::${activityType}::${activityId}` },
       },
     };
-    const result = await runQuery(queryObj);
+    const result = await runQuery(queryObj, null, null, false);
     return result.items || [];
   } catch (error) {
     logger.error("Error fetching products:", error);
@@ -173,7 +183,7 @@ async function fetchProductsForActivity(collectionId, activityType, activityId) 
 }
 
 /**
- * Fetches day-use activities for a collection, optionally filtered by activityId
+ * Fetches day-use activities for a collection
  */
 async function fetchDayUseActivities(collectionId) {
   try {
@@ -186,7 +196,7 @@ async function fetchDayUseActivities(collectionId) {
       },
     };
 
-    const result = await runQuery(queryObj);
+    const result = await runQuery(queryObj, null, null, false);
     return result.items || [];
   } catch (error) {
     logger.error("Error fetching day-use activities:", error);
@@ -211,7 +221,7 @@ async function fetchBookingsForActivity(collectionId, activityType, activityId, 
       },
     };
 
-    const result = await runQuery(queryObj);
+    const result = await runQuery(queryObj, null, null, false);
     return result.items || [];
   } catch (error) {
     logger.error("Error fetching bookings:", error);
@@ -236,35 +246,42 @@ async function resolveCollectionDisplayName(collectionId) {
 }
 
 /**
- * Resolves the facility display name from the activity's facility relationships
- * Returns the first facility's displayName, or empty string if none found
+ * "bcparks_7::trail::9" -> ["facility::bcparks_7", "trail::9"]
  */
-async function resolveFacilityDisplayName(collectionId, activity) {
+function facilityKeyToPkSk(facilityKey) {
+  const [collectionId, ...rest] = facilityKey.split("::");
+  return [`facility::${collectionId}`, rest.join("::")];
+}
+
+/**
+ * The activity's first linked facility's displayName, or empty string if none found
+ */
+async function resolveActivityFacilityDisplayName(cache, collectionId, activity) {
   try {
     const [facilityRef] = await getActivityFacilityLinks(collectionId, activity.activityType, activity.activityId);
-    if (!facilityRef) {
-      return '';
-    }
-    const facilityPk = facilityRef.pk;
-    const facilitySk = facilityRef.sk;
-
-    // Fetch the facility record
-    const queryObj = {
-      TableName: REFERENCE_DATA_TABLE_NAME,
-      KeyConditionExpression: "pk = :pk AND sk = :sk",
-      ExpressionAttributeValues: {
-        ":pk": { S: facilityPk },
-        ":sk": { S: facilitySk },
-      },
-    };
-
-    const result = await runQuery(queryObj);
-    const facility = result.items?.[0];
-    return facility?.displayName || '';
+    return facilityRef ? await resolveFacilityDisplayName(cache, facilityRef.pk, facilityRef.sk) : '';
   } catch (error) {
     logger.warn("Could not resolve facility display name:", error);
     return '';
   }
+}
+
+/**
+ * A facility's displayName, looked up once per request; empty string if it can't be read
+ */
+async function resolveFacilityDisplayName(cache, pk, sk) {
+  const id = `${pk}::${sk}`;
+  if (!cache.has(id)) {
+    cache.set(id, runQuery({
+      TableName: REFERENCE_DATA_TABLE_NAME,
+      KeyConditionExpression: "pk = :pk AND sk = :sk",
+      ExpressionAttributeValues: { ":pk": { S: pk }, ":sk": { S: sk } },
+    }).then((result) => result.items?.[0]?.displayName || '').catch((error) => {
+      logger.warn("Could not resolve facility display name:", error);
+      return '';
+    }));
+  }
+  return cache.get(id);
 }
 
 /**
