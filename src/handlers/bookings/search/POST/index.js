@@ -64,7 +64,7 @@ exports.handler = async function (event, context) {
       sortOrder: body?.sortOrder || 'desc',
       // distinctCustomers: one hit per customer. Scope is in the query, so only customers
       // with an in-scope booking appear. ponytail: total still counts bookings, not customers.
-      collapseField: (userIds || body?.distinctCustomers) ? 'userId.keyword' : null
+      collapseField: (userIds || body?.distinctCustomers === true) ? 'userId.keyword' : null
     };
 
     // Construct the search query

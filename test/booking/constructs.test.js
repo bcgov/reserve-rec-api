@@ -26,9 +26,16 @@ describe('AdminBookingsConstruct', () => {
       handlerPrefix: 'admin',
       openSearchDomainArn: SEARCH_DOMAIN,
       environment: { LOG_LEVEL: 'debug' },
+      pageTokenSecret: 'page-token-secret',
     });
     routes = result.routes;
     roles = result.roles;
+  });
+
+  it('gives the page token secret to the per-user listing only (#743 review)', () => {
+    const holders = Object.entries(roles).filter(([, r]) => r.env?.QR_SECRET_KEY).map(([file]) => file);
+    expect(holders).toEqual([`${DIR}/admin/user/_userId/GET/admin.js`]);
+    expect(roles[holders[0]].env.QR_SECRET_KEY).toBe('page-token-secret');
   });
 
   it('routes every admin bookings endpoint to its handler behind the custom authorizer', () => {
