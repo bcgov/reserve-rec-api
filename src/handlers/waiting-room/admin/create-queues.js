@@ -6,6 +6,7 @@ const { MODE2_COLLECTION_ID, offeringFor } = require('../utils/offerings');
 const { autoOffMs } = require('../utils/mode2');
 const { scheduleForDate, runTimes } = require('../utils/mode2-schedule');
 const { localDate, localDateTime } = require('../utils/local-time');
+const { notifyWaitingRoomChanged } = require('../utils/notify-admin');
 
 const TTL_BUFFER_HOURS = 48; // Queue META TTL: openingTime + 48h
 
@@ -119,6 +120,11 @@ exports.handler = async (event) => {
           });
         }
       }
+    }
+
+    // All queues of one request share an offering, so one event covers them.
+    if (created.length > 0) {
+      await notifyWaitingRoomChanged({ offering, id: created[0].queueId });
     }
 
     const statusCode = created.length > 0 ? 200 : 400;
