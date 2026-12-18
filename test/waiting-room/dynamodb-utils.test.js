@@ -315,9 +315,23 @@ describe('queue entries', () => {
     expect(sent(0).input.UpdateExpression).toBe('SET disconnectedAt = :now');
     expect(sent(0).input.ConditionExpression).toBe('connectionId = :cid');
     expect(sentValues(0)).toMatchObject({ ':cid': 'conn-9' });
-    expect(sent(1).input.UpdateExpression).toBe('SET connectionId = :cid REMOVE disconnectedAt');
+    expect(sent(1).input.UpdateExpression).toBe('SET connectionId = :cid REMOVE disconnectedAt, tabId');
     expect(sentValues(1)).toEqual({ ':cid': 'conn-9' });
     expect(unmarshall(sent(1).input.Key)).toEqual({ pk: queueId, sk: 'ENTRY#u-1' });
+  });
+
+  it('setConnectionId stores the tab that opened the connection', async () => {
+    await db.setConnectionId(queueId, 'u-1', 'conn-9', 'tab-1');
+    expect(sent(0).input.UpdateExpression).toBe('SET connectionId = :cid, tabId = :tab REMOVE disconnectedAt');
+    expect(sentValues(0)).toEqual({ ':cid': 'conn-9', ':tab': 'tab-1' });
+  });
+
+  it('setAdmissionId writes only while the entry is admitting or admitted', async () => {
+    await expect(db.setAdmissionId(queueId, 'u-1', 'aid-1')).resolves.toBe(true);
+    expect(sent(0).input.ConditionExpression).toBe('#status IN (:admitted, :admitting)');
+    expect(sentValues(0)).toMatchObject({ ':aid': 'aid-1', ':admitted': 'admitted', ':admitting': 'admitting' });
+    mockSend.mockRejectedValueOnce(Object.assign(new Error('cond'), { name: 'ConditionalCheckFailedException' }));
+    await expect(db.setAdmissionId(queueId, 'u-1', 'aid-2')).resolves.toBe(false);
   });
 
   it('setDisconnectedAt does nothing when the entry holds a newer connection', async () => {

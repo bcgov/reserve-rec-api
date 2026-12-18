@@ -530,15 +530,46 @@ async function setDisconnectedAt(queueId, userId, connectionId) {
 }
 
 /**
- * Sets a connectionId on a Queue Entry (called by WebSocket connect handler).
+ * Sets a connectionId and the tab that opened it on a Queue Entry (called by WebSocket
+ * connect handler). A null tabId removes any stored one.
  */
-async function setConnectionId(queueId, userId, connectionId) {
+async function setConnectionId(queueId, userId, connectionId, tabId = null) {
+  const values = { ':cid': connectionId };
+  if (tabId) values[':tab'] = tabId;
   await getClient().send(new UpdateItemCommand({
     TableName: TABLE_NAME,
     Key: marshall({ pk: queueId, sk: buildEntrySk(userId) }),
-    UpdateExpression: 'SET connectionId = :cid REMOVE disconnectedAt',
-    ExpressionAttributeValues: marshall({ ':cid': connectionId }),
+    UpdateExpression: tabId
+      ? 'SET connectionId = :cid, tabId = :tab REMOVE disconnectedAt'
+      : 'SET connectionId = :cid REMOVE disconnectedAt, tabId',
+    ExpressionAttributeValues: marshall(values),
   }));
+}
+
+/**
+ * Stores a claim's admission id while the entry is still admitting or admitted.
+ * Returns false when the entry has left those statuses.
+ */
+async function setAdmissionId(queueId, userId, admissionId) {
+  try {
+    await getClient().send(new UpdateItemCommand({
+      TableName: TABLE_NAME,
+      Key: marshall({ pk: queueId, sk: buildEntrySk(userId) }),
+      UpdateExpression: 'SET admissionId = :aid, updatedAt = :now',
+      ConditionExpression: '#status IN (:admitted, :admitting)',
+      ExpressionAttributeNames: { '#status': 'status' },
+      ExpressionAttributeValues: marshall({
+        ':aid': admissionId,
+        ':now': Math.floor(Date.now() / 1000),
+        ':admitted': 'admitted',
+        ':admitting': 'admitting',
+      }),
+    }));
+    return true;
+  } catch (err) {
+    if (err.name === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
 }
 
 /**
@@ -924,6 +955,7 @@ module.exports = {
   abandonQueueEntry,
   setDisconnectedAt,
   setConnectionId,
+  setAdmissionId,
   setEntryAdmitting,
   setEntryAdmitted,
   // Queries

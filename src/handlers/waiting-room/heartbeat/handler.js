@@ -10,6 +10,7 @@ const {
 } = require('../utils/token');
 const { getHmacSigningKey } = require('../utils/secrets');
 const { queueOffering } = require('../utils/offerings');
+const { isAdmissionSuperseded } = require('../utils/session');
 
 const ADMISSION_TTL_MINUTES = parseInt(process.env.ADMISSION_TTL_MINUTES || '15', 10);
 const MAX_ADMISSION_MINUTES = parseInt(process.env.MAX_ADMISSION_MINUTES || '30', 10);
@@ -70,6 +71,10 @@ exports.handler = async (event, context) => {
       return deny(offering, 403, 'Admission does not match this queue', 'QUEUE_MISMATCH', false);
     }
 
+    if (isAdmissionSuperseded(entry, payload)) {
+      return deny(offering, 403, 'This account claimed its admission in another browser', 'ADMISSION_SUPERSEDED');
+    }
+
     const now = Math.floor(Date.now() / 1000);
     const maxExpiryTime = entry.admittedAt + MAX_ADMISSION_MINUTES * 60;
 
@@ -80,7 +85,7 @@ exports.handler = async (event, context) => {
     }
 
     const admission = issueAdmission(
-      userId, entry.facilityKey, entry.dateKey, hmacKey, ADMISSION_TTL_MINUTES, maxExpiryTime
+      userId, entry.facilityKey, entry.dateKey, hmacKey, ADMISSION_TTL_MINUTES, maxExpiryTime, payload.aid
     );
     if (!admission) {
       return deny(offering, 403, 'Admission expired', 'EXPIRED');

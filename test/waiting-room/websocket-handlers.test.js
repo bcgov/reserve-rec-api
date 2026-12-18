@@ -86,6 +86,7 @@ describe('WebSocket $connect handler', () => {
       'QUEUE#golden-ears#camping#standard#2025-06-15',
       'user-sub-456',
       'conn-abc123',
+      null,
     );
     expect(db.putConnectionRecord).toHaveBeenCalledWith(
       'conn-abc123',

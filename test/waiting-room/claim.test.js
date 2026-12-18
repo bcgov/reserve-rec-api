@@ -15,6 +15,7 @@ jest.mock('/opt/base', () => ({
 jest.mock('../../src/handlers/waiting-room/utils/dynamodb', () => ({
   getQueueMeta: jest.fn(),
   getQueueEntry: jest.fn(),
+  setAdmissionId: jest.fn(),
 }));
 
 jest.mock('../../src/handlers/waiting-room/utils/secrets', () => ({
@@ -60,6 +61,7 @@ describe('WaitingRoom CLAIM handler', () => {
     jest.spyOn(Date, 'now').mockReturnValue(now * 1000);
     db.getQueueEntry.mockResolvedValue(validEntry);
     db.getQueueMeta.mockResolvedValue(validMeta);
+    db.setAdmissionId.mockResolvedValue(true);
   });
 
   afterEach(() => {
@@ -146,6 +148,23 @@ describe('WaitingRoom CLAIM handler', () => {
     expect(cookiePayload(second).exp).toBe(admissionExpiry);
     expect(cookieMaxAge(second)).toBe(60);
     expect(cookiePayload(first).exp).toBe(admissionExpiry);
+  });
+
+  it('stores a new admission id on each claim and puts it in the token', async () => {
+    const first = await handler(makeEvent(), {});
+    const second = await handler(makeEvent(), {});
+
+    const [firstAid, secondAid] = db.setAdmissionId.mock.calls.map(([, , aid]) => aid);
+    expect(db.setAdmissionId).toHaveBeenCalledWith(queueId, 'test-user-123', firstAid);
+    expect(cookiePayload(first).aid).toBe(firstAid);
+    expect(cookiePayload(second).aid).toBe(secondAid);
+    expect(secondAid).not.toBe(firstAid);
+  });
+
+  it('refuses the claim when the entry leaves admitted before its admission id is stored', async () => {
+    db.setAdmissionId.mockResolvedValue(false);
+    const result = await handler(makeEvent(), {});
+    expect(result.status).toBe(403);
   });
 
   it('refuses a claim at the moment admissionExpiry is reached', async () => {
