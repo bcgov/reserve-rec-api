@@ -115,7 +115,8 @@ function parseAdmissionCookie(cookieHeader, offering = DAYUSE) {
 }
 
 function admissionCookie(token, maxAgeSeconds, offering) {
-  return `${OFFERING_IDS[offering].cookieName}=${token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${maxAgeSeconds}`;
+  // Lax so a link from another site still carries it; booking also needs the bearer token, so Strict adds no CSRF guard.
+  return `${OFFERING_IDS[offering].cookieName}=${token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}`;
 }
 
 /**
