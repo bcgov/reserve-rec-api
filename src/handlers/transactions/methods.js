@@ -951,6 +951,7 @@ async function processTokenTransaction(body, userId, adminId) {
         vehicleInformation: body.vehicleInformation ?? bookingRecord.vehicleInformation,
         equipmentInformation: body.equipmentInformation ?? bookingRecord.equipmentInformation,
         smsOptIn: body.smsOptIn,
+        waiver: body.waiver ?? bookingRecord?.waiver
       },
       { sub: userId, clientTransactionId },
     );

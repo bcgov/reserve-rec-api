@@ -69,6 +69,13 @@ describe('GET /activities/{collectionId} (public) waiting room status', () => {
     expect(parse(res).data.waitingRoomActive).toBe(true);
   });
 
+  it("reads a backcountry activity's own Mode 2 pointer", async () => {
+    mockSend.mockResolvedValueOnce({}).mockResolvedValueOnce({});
+    const res = await get({ ...single, activityType: 'backcountryCamp' });
+    expect(unmarshall(mockSend.mock.calls[1][0].input.Key)).toEqual({ pk: 'MODE2', sk: 'ACTIVE#backcountry' });
+    expect(parse(res).data.waitingRoomActive).toBe(false);
+  });
+
   it('reports inactive when the pointed-to global queue is closed', async () => {
     mockSend
       .mockResolvedValueOnce({})

@@ -7,6 +7,7 @@ const { Exception, logger, sendResponse, filterByRole } = require('/opt/base');
 const { ALLOWED_FILTERS } = require('../../configs');
 const { ROLE_BASED_FILTERS } = require('../../../facilities/configs');
 const { getQueueMeta, getActiveMode2Meta } = require('../../../waiting-room/utils/dynamodb');
+const { offeringFor } = require('../../../waiting-room/utils/offerings');
 
 /**
  * Checks if a waiting room queue is active for the given facility + date.
@@ -17,8 +18,8 @@ async function getWaitingRoomStatus(collectionId, activityType, activityId, star
   try {
     const meta = await getQueueMeta(`QUEUE#${collectionId}#${activityType}#${activityId}#${startDate}`);
     if (!meta) {
-      // Facility-specific queue not found — check Mode 2 global queue
-      return { waitingRoomActive: !!(await getActiveMode2Meta()) };
+      // No facility queue: the activity's offering's Mode 2 holds it, if on.
+      return { waitingRoomActive: !!(await getActiveMode2Meta(offeringFor(activityType))) };
     }
     const active = meta.queueStatus !== 'closed';
     return {

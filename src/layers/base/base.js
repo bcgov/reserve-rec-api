@@ -26,6 +26,10 @@ const logger = createLogger({
         }
       }
 
+      // winston merges object arguments into info but drops the rest, such as logger.debug('event:', JSON.stringify(e))
+      const extra = (info[Symbol.for('splat')] || []).filter((a) => a === null || typeof a !== 'object');
+      if (extra.length) msg = [msg, ...extra.map(String)].join(' ');
+
       // Handle metadata
       const { level, message, timestamp, ...rest } = info;
       let restStr = '';
@@ -399,6 +403,20 @@ function requireRole(event, minRole) {
   return context;
 }
 
+/**
+ * Entry check for endpoints that scope each record afterwards: `minRole` or higher, or, for a
+ * record without `role`, the tier `minRole` maps to in at least one collection.
+ */
+function requireAdminEntry(event, minRole) {
+  const context = adminContext(event);
+  if (context.role) return requireRole(event, minRole);
+  const tier = ROLE_LEGACY_TIER[minRole];
+  if (!tier || !Object.values(context.permissions).some((held) => meetsTier(held, tier))) {
+    throw refuse(`requires the ${minRole} role or higher`);
+  }
+  return context;
+}
+
 // A record without `role`: the tier the role maps to, in the collection of every key.
 function legacyTierCovers(context, minRole, keys) {
   const tier = ROLE_LEGACY_TIER[minRole];
@@ -726,6 +744,7 @@ module.exports = {
   meetsTier,
   adminContext,
   requireRole,
+  requireAdminEntry,
   checkFacilityScope,
   checkRequestedFacilityKeys,
   permittedFacilityKeys,

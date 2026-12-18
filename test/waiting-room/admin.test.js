@@ -33,6 +33,8 @@ jest.mock('../../src/handlers/waiting-room/utils/dynamodb', () => ({
   getActiveMode2QueueId: jest.fn(),
   setActiveMode2QueueId: jest.fn(),
   clearActiveMode2QueueId: jest.fn(),
+  getActiveMode2Meta: jest.fn(),
+  listMode2Schedules: jest.fn().mockResolvedValue([]),
 }));
 
 // Persistent CF send mock so the cached CloudFrontClient singleton reuses it
@@ -55,7 +57,7 @@ jest.mock('@aws-sdk/client-apigatewaymanagementapi', () => ({
   DeleteConnectionCommand: jest.fn((args) => ({ __cmd: 'Delete', ...args })),
 }));
 
-const { sendResponse, checkAuthContext } = require('/opt/base');
+const { sendResponse, checkAuthContext, logger } = require('/opt/base');
 const db = require('../../src/handlers/waiting-room/utils/dynamodb');
 // CloudFrontClient import not needed directly — we use mockCFSend
 
@@ -123,6 +125,15 @@ describe('list-queues handler', () => {
     expect(queues[1]).not.toHaveProperty('firstReleaseAt');
   });
 
+  it('includes when a Mode 2 queue turns off and which schedule turned it on', async () => {
+    const autoOffAt = '2023-11-15T01:30:00.000Z';
+    db.scanAllQueueMetas.mockResolvedValue([
+      { ...mockQueue, pk: 'QUEUE#MODE2#global#1#2023-11-14', autoOffAt, scheduleId: 'sched-1' },
+    ]);
+    const res = await handler({ queryStringParameters: {} });
+    expect(JSON.parse(res.body).data.queues[0]).toMatchObject({ autoOffAt, scheduleId: 'sched-1' });
+  });
+
   it('returns 400 for invalid status', async () => {
     const res = await handler({ queryStringParameters: { status: 'invalid' } });
     expect(res.statusCode).toBe(400);
@@ -166,6 +177,64 @@ describe('create-queues handler', () => {
   it('returns 400 when required fields missing', async () => {
     const res = await handler({ body: JSON.stringify({ collectionId: 'x' }) });
     expect(res.statusCode).toBe(400);
+  });
+
+  it('refuses a Mode 1 queue in the MODE2 collection', async () => {
+    db.createQueueMeta.mockResolvedValue({});
+    const res = await handler({ body: JSON.stringify({ ...validBody, collectionId: 'MODE2' }) });
+    expect(res.statusCode).toBe(400);
+    expect(db.createQueueMeta).not.toHaveBeenCalled();
+  });
+
+  describe('while Mode 2 is on', () => {
+    const mode2Meta = { facilityKey: 'MODE2#global#1', queueStatus: 'releasing', autoOffAt: '2025-06-01T16:00:00Z' };
+    const body = {
+      ...validBody,
+      openingTimes: [
+        { startDate: '2025-06-15', openingTime: '2025-06-01T15:59:00Z' },
+        { startDate: '2025-06-16', openingTime: '2025-06-01T16:00:00Z' },
+      ],
+    };
+
+    it('refuses a facility queue that opens before Mode 2 turns off', async () => {
+      db.getActiveMode2Meta.mockResolvedValueOnce(mode2Meta);
+      db.createQueueMeta.mockResolvedValue({});
+      const res = JSON.parse((await handler({ body: JSON.stringify(body) })).body);
+      expect(res.data.created.map(c => c.startDate)).toEqual(['2025-06-16']);
+      expect(res.data.errors[0]).toMatchObject({ startDate: '2025-06-15', reason: expect.stringMatching(/^Mode 2 is on until 2025-06-01 09:00 \(Pacific\); a facility queue can't open during Mode 2$/) });
+    });
+
+    it('refuses a facility queue that opens during a scheduled Mode 2 run', async () => {
+      // 06:50 to 07:31 Pacific: on at 06:50, first release 07:01, on for 30 minutes after.
+      db.listMode2Schedules.mockResolvedValueOnce([
+        { kind: 'daily', enabled: true, startDate: '2025-06-01', onAt: '06:50', firstReleaseAt: '07:01', stayOnMinutes: 30 },
+      ]);
+      db.createQueueMeta.mockResolvedValue({});
+      const res = JSON.parse((await handler({ body: JSON.stringify({
+        ...validBody,
+        openingTimes: [
+          { startDate: '2025-06-15', openingTime: '2025-06-10T14:00:00Z' },
+          { startDate: '2025-06-16', openingTime: '2025-06-10T14:31:00Z' },
+        ],
+      }) })).body);
+      expect(res.data.created.map(c => c.startDate)).toEqual(['2025-06-16']);
+      expect(res.data.errors[0]).toMatchObject({ startDate: '2025-06-15', reason: expect.stringMatching(/^A Mode 2 schedule runs from 2025-06-10 06:50 to 07:31 \(Pacific\)/) });
+    });
+
+    it("creates another offering's queue", async () => {
+      db.getActiveMode2Meta.mockImplementationOnce(async off => (off === 'dayuse' ? mode2Meta : null));
+      db.createQueueMeta.mockResolvedValue({});
+      const res = JSON.parse((await handler({ body: JSON.stringify({ ...body, activityType: 'backcountryCamp' }) })).body);
+      expect(res.data.created).toHaveLength(2);
+      expect(db.listMode2Schedules).toHaveBeenCalledWith('backcountry');
+    });
+
+    it("refuses a backcountry queue during backcountry's own Mode 2", async () => {
+      db.getActiveMode2Meta.mockImplementationOnce(async off => (off === 'backcountry' ? { ...mode2Meta, facilityKey: 'MODE2#backcountry#1' } : null));
+      db.createQueueMeta.mockResolvedValue({});
+      const res = JSON.parse((await handler({ body: JSON.stringify({ ...body, activityType: 'backcountryCamp' }) })).body);
+      expect(res.data.created.map(c => c.startDate)).toEqual(['2025-06-16']);
+    });
   });
 
   it('returns 400 when openingTimes is empty array', async () => {
@@ -563,6 +632,54 @@ describe('toggle-mode2 handler', () => {
     expect(updatedNames).toEqual(['WaitingRoomViewerFn-wr', 'FrontDoorViewerFn-fd']);
   });
 
+  describe('published viewer function (reserve-rec-public#1036)', () => {
+    // Activate on both targets, then run the code each UpdateFunction call published.
+    let standalone;
+    let frontDoor;
+    beforeEach(async () => {
+      process.env.FRONT_DOOR_VIEWER_FUNCTION_NAME = 'FrontDoorViewerFn-fd';
+      await handler({ body: JSON.stringify({ active: true }) });
+      delete process.env.FRONT_DOOR_VIEWER_FUNCTION_NAME;
+      const fns = Object.fromEntries(mockCFSend.mock.calls
+        .map(([cmd]) => cmd)
+        .filter((cmd) => cmd.__cmd === 'Update')
+        .map((cmd) => [cmd.Name, new Function(`${Buffer.from(cmd.FunctionCode).toString()}\nreturn handler;`)()]));
+      standalone = fns['WaitingRoomViewerFn-wr'];
+      frontDoor = fns['FrontDoorViewerFn-fd'];
+    });
+    const viewerEvent = (uri, cookies = {}) => ({ request: { uri, querystring: {}, cookies } });
+    const admitted = { 'bcparks-admission': { value: 'token' } };
+
+    it('redirects an unadmitted gated request to the waiting room, keeping the destination', async () => {
+      // A rewrite would leave the browser on /dayuse/cart, and waitingroom.js would
+      // build its API path from that (/dayuse/cartapi/config).
+      expect(await frontDoor(viewerEvent('/dayuse/cart'))).toEqual({
+        statusCode: 302,
+        statusDescription: 'Found',
+        headers: { location: { value: '/dayuse/waitingroom.html?returnUrl=%2Fdayuse%2Fcart' } },
+      });
+      expect((await standalone(viewerEvent('/checkout/step-2'))).headers.location.value)
+        .toBe('/waitingroom.html?returnUrl=%2Fcheckout%2Fstep-2');
+    });
+
+    it('lets an admitted request through', async () => {
+      expect(await frontDoor(viewerEvent('/dayuse/cart', admitted)))
+        .toMatchObject({ uri: '/dayuse/index.html' });
+      expect(await standalone(viewerEvent('/cart', admitted))).toMatchObject({ uri: '/cart' });
+    });
+
+    it('serves the waiting room page itself, so the redirect cannot loop', async () => {
+      expect(await frontDoor(viewerEvent('/dayuse/waitingroom.html')))
+        .toMatchObject({ uri: '/dayuse/waitingroom.html' });
+      expect(await standalone(viewerEvent('/waitingroom.html'))).toMatchObject({ uri: '/waitingroom.html' });
+    });
+
+    it('leaves pages that are not gated alone', async () => {
+      expect(await frontDoor(viewerEvent('/dayuse/search'))).toMatchObject({ uri: '/dayuse/index.html' });
+      expect(await standalone(viewerEvent('/search'))).toMatchObject({ uri: '/search' });
+    });
+  });
+
   it('deactivates Mode 2 (active: false) — closes all releasing Mode 2 queues', async () => {
     db.scanQueuesByStatus.mockResolvedValue([
       { pk: 'QUEUE#MODE2#global#1#2026-03-05', queueStatus: 'releasing' },
@@ -607,6 +724,21 @@ describe('toggle-mode2 handler', () => {
     );
     // one PostToConnection + one DeleteConnection per entry
     expect(mockWsSend).toHaveBeenCalledTimes(4);
+  });
+
+  it('logs the error name and HTTP status when a queueClosed push fails', async () => {
+    process.env.WEBSOCKET_MANAGEMENT_ENDPOINT = 'https://ws.example.com/ws';
+    db.scanQueuesByStatus.mockResolvedValue([{ pk: 'QUEUE#MODE2#global#1#2026-03-05', queueStatus: 'releasing' }]);
+    db.queryQueueEntries.mockResolvedValue([
+      { pk: 'QUEUE#MODE2#global#1#2026-03-05', userId: 'user-1', connectionId: 'conn-1', status: 'waiting' },
+    ]);
+    db.updateQueueEntryStatus.mockResolvedValue({});
+    mockWsSend.mockRejectedValueOnce(Object.assign(new Error('UnknownError'), { name: 'Unknown', $metadata: { httpStatusCode: 410 } }));
+
+    const res = await handler({ body: JSON.stringify({ active: false }) });
+    delete process.env.WEBSOCKET_MANAGEMENT_ENDPOINT;
+    expect(res.statusCode).toBe(200);
+    expect(logger.warn).toHaveBeenCalledWith('Could not push queueClosed to conn-1: Unknown (HTTP 410): UnknownError');
   });
 
   describe('active Mode 2 pointer', () => {
@@ -666,15 +798,133 @@ describe('toggle-mode2 handler', () => {
       expect(db.clearActiveMode2QueueId).not.toHaveBeenCalled();
     });
 
-    it('closes a reopened queue but keeps the pointer it already had when the CloudFront update fails', async () => {
+    it('opens today\'s queue, not the closed one a stale pointer names', async () => {
       db.getActiveMode2QueueId.mockResolvedValue('QUEUE#MODE2#global#1#2023-11-13');
-      db.getQueueMeta.mockResolvedValue({ pk: 'QUEUE#MODE2#global#1#2023-11-13', queueStatus: 'closed' });
+      db.getQueueMeta.mockImplementation(async id => (id === 'QUEUE#MODE2#global#1#2023-11-13'
+        ? { pk: id, queueStatus: 'closed', totalEntries: 9, admittedCount: 4 } : undefined));
+
+      const res = await handler({ body: JSON.stringify({ active: true }) });
+
+      expect(JSON.parse(res.body).data.queueId).toBe('QUEUE#MODE2#global#1#2023-11-14');
+      expect(db.putQueueMeta.mock.calls[0][0]).toMatchObject({ pk: 'QUEUE#MODE2#global#1#2023-11-14', totalEntries: 0 });
+      expect(db.setActiveMode2QueueId).toHaveBeenCalledWith('QUEUE#MODE2#global#1#2023-11-14');
+    });
+
+    it('closes the new queue and points back at the stale one when the CloudFront update fails', async () => {
+      db.getActiveMode2QueueId.mockResolvedValue('QUEUE#MODE2#global#1#2023-11-13');
+      db.getQueueMeta.mockImplementation(async id => (id === 'QUEUE#MODE2#global#1#2023-11-13'
+        ? { pk: id, queueStatus: 'closed' } : undefined));
       mockCFSend.mockRejectedValue(new Error('CF error'));
 
       await handler({ body: JSON.stringify({ active: true }) });
 
-      expect(db.updateQueueMetaStatus).toHaveBeenCalledWith('QUEUE#MODE2#global#1#2023-11-13', 'closed');
+      expect(db.updateQueueMetaStatus).toHaveBeenCalledWith('QUEUE#MODE2#global#1#2023-11-14', 'closed');
+      expect(db.setActiveMode2QueueId).toHaveBeenLastCalledWith('QUEUE#MODE2#global#1#2023-11-13');
       expect(db.clearActiveMode2QueueId).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('an off that fails partway', () => {
+    const QUEUE = 'QUEUE#MODE2#global#1#2023-11-14';
+    beforeEach(() => {
+      db.getActiveMode2QueueId.mockResolvedValue(QUEUE);
+      db.scanQueuesByStatus.mockResolvedValue([{ pk: QUEUE, queueStatus: 'releasing' }]);
+    });
+
+    it('keeps the pointer when the pass-through cannot be published, so it can be retried', async () => {
+      mockCFSend.mockRejectedValue(new Error('CF error'));
+      const res = await handler({ body: JSON.stringify({ active: false }) });
+      expect(res.statusCode).toBe(500);
+      expect(db.updateQueueMetaStatus).toHaveBeenCalledWith(QUEUE, 'closed');
+      expect(db.clearActiveMode2QueueId).not.toHaveBeenCalled();
+    });
+
+    it('keeps the pointer when releasing waiting users fails', async () => {
+      db.queryQueueEntries.mockResolvedValue([{ pk: QUEUE, userId: 'u1', status: 'waiting' }]);
+      db.updateQueueEntryStatus.mockRejectedValue(new Error('DDB error'));
+      await handler({ body: JSON.stringify({ active: false }) });
+      expect(mockCFSend).not.toHaveBeenCalled();
+      expect(db.clearActiveMode2QueueId).not.toHaveBeenCalled();
+    });
+
+    it('on retry, releases the pointer queue\'s users though it is already closed, then publishes and clears', async () => {
+      db.scanQueuesByStatus.mockResolvedValue([]);
+      db.queryQueueEntries.mockResolvedValue([{ pk: QUEUE, userId: 'u1', status: 'waiting' }]);
+      db.updateQueueEntryStatus.mockResolvedValue({});
+      await handler({ body: JSON.stringify({ active: false }) });
+      expect(db.updateQueueEntryStatus).toHaveBeenCalledWith(QUEUE, 'u1', 'abandoned', null, { abandonedAt: NOW_UNIX });
+      expect(cfCommandSequence()).toEqual(['Get', 'Update', 'Publish']);
+      expect(db.clearActiveMode2QueueId.mock.invocationCallOrder[0])
+        .toBeGreaterThan(mockCFSend.mock.invocationCallOrder[2]);
+    });
+  });
+
+  describe('queue id and same-day resume', () => {
+    it('names the queue for the local date, not the UTC one, at 17:30 local', async () => {
+      Date.now.mockReturnValue(Date.parse('2026-07-15T00:30:00Z'));
+      const res = await handler({ body: JSON.stringify({ active: true }) });
+      expect(JSON.parse(res.body).data.queueId).toBe('QUEUE#MODE2#global#1#2026-07-14');
+    });
+
+    it('resumes the same queue, counters kept, on Deactivate then Activate the same local day', async () => {
+      Date.now.mockReturnValue(Date.parse('2026-07-14T14:00:00Z'));
+      const first = JSON.parse((await handler({ body: JSON.stringify({ active: true }) })).body).data.queueId;
+      const storedMeta = { ...db.putQueueMeta.mock.calls[0][0], totalEntries: 40, admittedCount: 25 };
+
+      db.getActiveMode2QueueId.mockResolvedValue(first);
+      db.scanQueuesByStatus.mockResolvedValue([storedMeta]);
+      await handler({ body: JSON.stringify({ active: false }) });
+
+      Date.now.mockReturnValue(Date.parse('2026-07-15T00:30:00Z'));
+      db.getActiveMode2QueueId.mockResolvedValue(null);
+      db.getQueueMeta.mockResolvedValue({ ...storedMeta, queueStatus: 'closed' });
+      db.putQueueMeta.mockClear();
+      const second = JSON.parse((await handler({ body: JSON.stringify({ active: true }) })).body).data.queueId;
+
+      expect(first).toBe('QUEUE#MODE2#global#1#2026-07-14');
+      expect(second).toBe(first);
+      expect(db.putQueueMeta.mock.calls[0][0]).toMatchObject({ pk: first, queueStatus: 'releasing', totalEntries: 40, admittedCount: 25 });
+    });
+  });
+
+  describe('stayOnMinutes', () => {
+    const MIN = 60 * 1000;
+    const activate = extra => handler({ body: JSON.stringify({ active: true, ...extra }) });
+    const storedAutoOffAt = () => db.putQueueMeta.mock.calls[0][0].autoOffAt;
+
+    it('turns off stayOnMinutes after the first release', async () => {
+      const firstReleaseAt = new Date(NOW_UNIX * 1000 + 30 * MIN).toISOString();
+      const res = await activate({ firstReleaseAt, stayOnMinutes: 60 });
+      expect(res.statusCode).toBe(200);
+      expect(storedAutoOffAt()).toBe(new Date(NOW_UNIX * 1000 + 90 * MIN).toISOString());
+      expect(JSON.parse(res.body).data.autoOffAt).toBe(storedAutoOffAt());
+    });
+
+    it('counts from now when there is no first release time', async () => {
+      await activate({ stayOnMinutes: 30 });
+      expect(storedAutoOffAt()).toBe(new Date(NOW_UNIX * 1000 + 30 * MIN).toISOString());
+    });
+
+    it('uses 180 minutes when the request has none', async () => {
+      await activate({});
+      expect(storedAutoOffAt()).toBe(new Date(NOW_UNIX * 1000 + 180 * MIN).toISOString());
+    });
+
+    it('drops the scheduleId of an earlier scheduled run when turned on by hand', async () => {
+      db.getQueueMeta.mockResolvedValue({ scheduleId: 'sched-1', queueStatus: 'closed', totalEntries: 3 });
+      await activate({ stayOnMinutes: 30 });
+      expect(db.putQueueMeta.mock.calls[0][0]).not.toHaveProperty('scheduleId');
+    });
+
+    it.each([0, 14, 181, 60.5, '60'])('refuses stayOnMinutes %p with 400 and writes nothing', async (stayOnMinutes) => {
+      const res = await activate({ stayOnMinutes });
+      expect(res.statusCode).toBe(400);
+      expect(db.putQueueMeta).not.toHaveBeenCalled();
+      expect(mockCFSend).not.toHaveBeenCalled();
+    });
+
+    it.each([15, 180])('accepts stayOnMinutes %p', async (stayOnMinutes) => {
+      expect((await activate({ stayOnMinutes })).statusCode).toBe(200);
     });
   });
 
@@ -699,6 +949,87 @@ describe('toggle-mode2 handler', () => {
     mockCFSend.mockRejectedValue(new Error('CF error'));
     const res = await handler({ body: JSON.stringify({ active: true }) });
     expect(res.statusCode).toBe(500);
+  });
+
+  describe('per offering', () => {
+    const DAYUSE_QUEUE = 'QUEUE#MODE2#global#1#2026-03-05';
+    const BC_QUEUE = 'QUEUE#MODE2#backcountry#1#2026-03-05';
+    const updatedNames = () => mockCFSend.mock.calls.map(([cmd]) => cmd).filter(cmd => cmd.__cmd === 'Update').map(cmd => cmd.Name);
+
+    beforeEach(() => {
+      process.env.FRONT_DOOR_VIEWER_FUNCTION_NAME = 'FrontDoorViewerFn-fd';
+      process.env.BACKCOUNTRY_VIEWER_FUNCTION_NAME = 'BackcountryViewerFn-bc';
+      db.scanQueuesByStatus.mockResolvedValue([
+        { pk: DAYUSE_QUEUE, queueStatus: 'releasing' },
+        { pk: BC_QUEUE, queueStatus: 'releasing' },
+      ]);
+    });
+    afterEach(() => {
+      delete process.env.FRONT_DOOR_VIEWER_FUNCTION_NAME;
+      delete process.env.BACKCOUNTRY_VIEWER_FUNCTION_NAME;
+    });
+
+    it("turns backcountry on with its own queue, pointer and function, leaving day use's alone", async () => {
+      const res = await handler({ body: JSON.stringify({ active: true, offering: 'backcountry' }) });
+      expect(res.statusCode).toBe(200);
+      const { queueId, offering } = JSON.parse(res.body).data;
+      expect(offering).toBe('backcountry');
+      expect(queueId).toMatch(/^QUEUE#MODE2#backcountry#1#/);
+      expect(db.getActiveMode2QueueId).toHaveBeenCalledWith('backcountry');
+      expect(db.putQueueMeta.mock.calls[0][0]).toMatchObject({ pk: queueId, facilityKey: 'MODE2#backcountry#1' });
+      expect(db.setActiveMode2QueueId).toHaveBeenCalledWith(queueId);
+      expect(updatedNames()).toEqual(['BackcountryViewerFn-bc']);
+    });
+
+    it("turns backcountry off, closing only its queues, pointer and function", async () => {
+      const res = await handler({ body: JSON.stringify({ active: false, offering: 'backcountry' }) });
+      expect(res.statusCode).toBe(200);
+      expect(db.updateQueueMetaStatus.mock.calls).toEqual([[BC_QUEUE, 'closed']]);
+      expect(db.queryQueueEntries.mock.calls.map(([pk]) => pk)).toEqual([BC_QUEUE]);
+      expect(db.clearActiveMode2QueueId).toHaveBeenCalledWith('backcountry');
+      expect(updatedNames()).toEqual(['BackcountryViewerFn-bc']);
+    });
+
+    it("turns day use off without an offering, leaving backcountry's queue, pointer and function", async () => {
+      const res = await handler({ body: JSON.stringify({ active: false }) });
+      expect(res.statusCode).toBe(200);
+      expect(db.updateQueueMetaStatus.mock.calls).toEqual([[DAYUSE_QUEUE, 'closed']]);
+      expect(db.getActiveMode2QueueId).toHaveBeenCalledWith('dayuse');
+      expect(db.clearActiveMode2QueueId).toHaveBeenCalledWith('dayuse');
+      expect(updatedNames()).toEqual(['WaitingRoomViewerFn-wr', 'FrontDoorViewerFn-fd']);
+    });
+
+    it("publishes a backcountry gate that only backcountry's cookie passes", async () => {
+      await handler({ body: JSON.stringify({ active: true, offering: 'backcountry' }) });
+      const code = Buffer.from(mockCFSend.mock.calls.map(([cmd]) => cmd).find(cmd => cmd.__cmd === 'Update').FunctionCode).toString();
+      const gate = new Function(`${code}\nreturn handler;`)();
+      const viewerEvent = (uri, cookies = {}) => ({ request: { uri, querystring: {}, cookies } });
+
+      expect((await gate(viewerEvent('/backcountry/cart', { 'bcparks-admission': { value: 'day-use-token' } }))).headers.location.value)
+        .toBe('/backcountry/waitingroom.html?returnUrl=%2Fbackcountry%2Fcart');
+      expect(await gate(viewerEvent('/backcountry/cart', { 'bcparks-admission-backcountry': { value: 'token' } })))
+        .toMatchObject({ uri: '/backcountry/index.html' });
+      for (const path of ['checkout', 'reservation-flow', 'cart', 'facility', 'booking-confirmation', 'payment-retry']) {
+        expect((await gate(viewerEvent(`/backcountry/${path}`))).statusCode).toBe(302);
+      }
+      expect(await gate(viewerEvent('/backcountry/search'))).toMatchObject({ uri: '/backcountry/index.html' });
+    });
+
+    it('answers 503 for backcountry when its function is not configured, writing nothing', async () => {
+      delete process.env.BACKCOUNTRY_VIEWER_FUNCTION_NAME;
+      const res = await handler({ body: JSON.stringify({ active: true, offering: 'backcountry' }) });
+      expect(res.statusCode).toBe(503);
+      expect(db.putQueueMeta).not.toHaveBeenCalled();
+      expect(mockCFSend).not.toHaveBeenCalled();
+    });
+
+    it('refuses an unknown offering with 400, writing nothing', async () => {
+      const res = await handler({ body: JSON.stringify({ active: true, offering: 'Backcountry' }) });
+      expect(res.statusCode).toBe(400);
+      expect(JSON.parse(res.body).message).toBe('offering must be one of dayuse, backcountry');
+      expect(db.putQueueMeta).not.toHaveBeenCalled();
+      expect(mockCFSend).not.toHaveBeenCalled();
+    });
   });
 });
 
