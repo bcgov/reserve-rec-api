@@ -49,11 +49,20 @@ Server to client, one per event:
   customers new to a park (that park's staff). From the transactional table stream.
 - `waitingRoom`: superadmins only, like the waiting room admin routes. Sent by
   the waiting room Lambdas through `notifyWaitingRoomChanged()`
-  (`src/handlers/waiting-room/utils/notify-admin.js`) when Mode 2 turns on or
-  off, a release admits someone or closes a queue, a Mode 2 schedule is created,
-  edited or deleted, or a scheduled on is skipped or fails. Each event is
-  `type: "changed"`, `id` the queue or schedule id, `data: { offering }`. Joins
-  send nothing.
+  (`src/handlers/waiting-room/utils/notify-admin.js`). Each event is
+  `type: "changed"`, `id` the queue or schedule id, `data: { offering }`.
+
+  | Publishes | Where |
+  | --- | --- |
+  | Mode 2 turned on or off, by hand or by schedule | `utils/mode2.js` |
+  | A release that admits someone or closes a queue | `release/handler.js` |
+  | A Mode 2 schedule created, edited or deleted | `admin/mode2-schedules.js` |
+  | A scheduled on that is skipped or fails | `admin/mode2-scheduler.js` |
+  | A facility queue closed, created or deleted | `admin/close-queue.js`, `create-queues.js`, `delete-queue.js` |
+
+  Joins send nothing: there are too many during a rush, and the waiting count
+  updates at the next release. A failed scheduled off sends nothing either; it
+  is retried every minute.
 
 ## Adding a topic
 
@@ -214,6 +223,12 @@ The admin app subscribes with `RealtimeService.topic$('<name>')`, which opens
 the socket while at least one topic has subscribers. Handle the new topic's
 types there and ignore the rest. A page that only reloads on change uses
 `RealtimeService.refetchOn('<name>')` instead.
+
+Deploy the API before an admin page that subscribes to a new topic. An API
+without the topic answers `subscribe` with `{"type":"error","code":"unknown_topic"}`
+(no topic named), so the client never sees `subscribed` and counts a failed
+connect. After 5 it stops realtime for that browser session, which also stops
+every other topic until the session refreshes.
 
 ## Testing
 

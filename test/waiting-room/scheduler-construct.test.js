@@ -82,7 +82,7 @@ describe('backcountry Mode 2 switch', () => {
 });
 
 describe('admin realtime feed', () => {
-  it('lets only the Lambdas that change Mode 2 state or schedules publish to the admin feed', () => {
+  it('lets only the Lambdas that change Mode 2 state, schedules or queues publish to the admin feed', () => {
     const { stack, construct, template } = build({ viewerFunctionName: 'viewer' });
     const resources = template.toJSON().Resources;
     const fns = Object.entries(construct).filter(([, v]) => v?.node?.defaultChild?.cfnResourceType === 'AWS::Lambda::Function');
@@ -90,7 +90,10 @@ describe('admin realtime feed', () => {
       const env = resources[stack.getLogicalId(fn.node.defaultChild)].Properties.Environment?.Variables ?? {};
       return 'ADMIN_REALTIME_TABLE_NAME' in env && 'ADMIN_REALTIME_MANAGEMENT_ENDPOINT' in env;
     }).map(([name]) => name);
-    expect(publishers.sort()).toEqual(['mode2SchedulerFunction', 'mode2SchedulesFunction', 'toggleMode2Function']);
+    expect(publishers.sort()).toEqual([
+      'closeQueueFunction', 'createQueuesFunction', 'deleteQueueFunction',
+      'mode2SchedulerFunction', 'mode2SchedulesFunction', 'toggleMode2Function',
+    ]);
     template.hasResourceProperties('AWS::IAM::Policy', {
       Roles: [{ Ref: stack.getLogicalId(construct.mode2SchedulesFunction.role.node.defaultChild) }],
       PolicyDocument: { Statement: Match.arrayWith([Match.objectLike({ Action: ['dynamodb:Query', 'dynamodb:BatchGetItem', 'dynamodb:DeleteItem'] })]) },

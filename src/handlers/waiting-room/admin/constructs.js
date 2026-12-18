@@ -76,6 +76,7 @@ class AdminWaitingRoomConstruct extends LambdaConstruct {
 
     this.listQueuesFunction = makeAdminFn('listQueuesFunction', 'list-queues.js');
     this.createQueuesFunction = makeAdminFn('createQueuesFunction', 'create-queues.js');
+    grantRealtimePublish(this.createQueuesFunction);
 
     // Pushing queueClosed over the websocket fails with AccessDenied without this,
     // and callers only log that at debug (see waiting-room-stack.js's identical grant).
@@ -90,8 +91,10 @@ class AdminWaitingRoomConstruct extends LambdaConstruct {
 
     this.closeQueueFunction = makeAdminFn('closeQueueFunction', 'close-queue.js');
     grantWsManageConnections(this.closeQueueFunction);
+    grantRealtimePublish(this.closeQueueFunction);
 
     this.deleteQueueFunction = makeAdminFn('deleteQueueFunction', 'delete-queue.js');
+    grantRealtimePublish(this.deleteQueueFunction);
     this.queueMetricsFunction = makeAdminFn('queueMetricsFunction', 'queue-metrics.js');
 
     // Mode 2 on/off (utils/mode2.js) publishes the viewer functions and pushes
