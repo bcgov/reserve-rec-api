@@ -85,10 +85,42 @@ const customers = {
   },
 };
 
-// Sent by the waiting room Lambdas (publish()); every waiting-room admin route is superadmin only.
+const QUEUE_COUNT_FIELDS = ['queueStatus', 'totalEntries', 'admittedCount', 'abandonedCount'];
+
+// `changed` is sent by the waiting room Lambdas (publish()); `counts` comes from the queue META stream.
+// Every waiting-room admin route is superadmin only.
 const waitingRoom = {
-  source: null,
+  source: 'waitingRoom',
   minTier: 'superadmin',
+  // A join moves totalEntries on every request, so the publisher sends only each queue's last state per batch.
+  coalesce: true,
+  // Queue META rows only; connection rows share sk META, and deletes are announced by the delete route.
+  filters: () => [{
+    eventName: ['INSERT', 'MODIFY'],
+    dynamodb: { Keys: { pk: { S: [{ prefix: 'QUEUE#' }] }, sk: { S: ['META'] } } },
+  }],
+
+  resolve(record, deps) {
+    const change = record.dynamodb;
+    const newImage = change?.NewImage && deps.unmarshall(change.NewImage);
+    if (!newImage) return null;
+    const oldImage = change.OldImage ? deps.unmarshall(change.OldImage) : {};
+    if (QUEUE_COUNT_FIELDS.every((field) => newImage[field] === oldImage[field])) return null;
+
+    const { queueOffering } = require('../waiting-room/utils/offerings');
+    return {
+      type: 'counts',
+      id: newImage.pk,
+      data: {
+        offering: queueOffering(newImage.pk),
+        queueStatus: newImage.queueStatus,
+        totalEntries: newImage.totalEntries || 0,
+        admittedCount: newImage.admittedCount || 0,
+        abandonedCount: newImage.abandonedCount || 0,
+      },
+    };
+  },
+
   audience: (_event, permissions) => isSuperAdmin(permissions),
 };
 
