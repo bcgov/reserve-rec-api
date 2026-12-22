@@ -20,6 +20,7 @@ const {
 } = require('./dynamodb');
 const { localDate } = require('./local-time');
 const { DAYUSE, OFFERING_IDS, mode2QueuePrefix } = require('./offerings');
+const { notifyWaitingRoomChanged } = require('./notify-admin');
 
 const REGION = 'us-east-1'; // CloudFront is a global service, API endpoint is us-east-1
 
@@ -195,9 +196,9 @@ async function activateMode2({ offering = DAYUSE, batchSize, releaseIntervalSeco
   logger.info(`${offering} Mode 2 queue created: ${queueId} (batchSize=${batchSize}, interval=${releaseIntervalSeconds}s, releaseMode=${releaseMode}, autoOffAt=${autoOffAt}${scheduleId ? `, scheduleId=${scheduleId}` : ''})`);
 
   // Written before the gate so it never serves without a queue; a CloudFront failure undoes it.
+  let functionNames;
   try {
-    const functionNames = await publishViewerFunctions(targets, true, queueId, offering);
-    return { queueId, functionNames, publishedAt: now };
+    functionNames = await publishViewerFunctions(targets, true, queueId, offering);
   } catch (cfErr) {
     // Undo only what this call changed: a queue that was already live keeps
     // running on its previous settings; a queue this call opened is closed again.
@@ -218,6 +219,8 @@ async function activateMode2({ offering = DAYUSE, batchSize, releaseIntervalSeco
     }
     throw cfErr;
   }
+  await notifyWaitingRoomChanged({ offering, id: queueId });
+  return { queueId, functionNames, publishedAt: now };
 }
 
 /** Turns an offering's Mode 2 off: closes its releasing Mode 2 queues, tells waiting users, publishes the pass-through. */
@@ -275,6 +278,7 @@ async function deactivateMode2(offering = DAYUSE) {
   // Cleared last, so a failure before here leaves the pointer for the scheduler to retry the off.
   await clearActiveMode2QueueId(offering);
   logger.info(`${offering} Mode 2 deactivated: closed ${mode2QueueIds.length} queue(s), released ${releasedCount} waiting user(s)`);
+  await notifyWaitingRoomChanged({ offering, id: activeQueueId ?? offering });
   return { queueId: activeQueueId, functionNames, publishedAt: now };
 }
 

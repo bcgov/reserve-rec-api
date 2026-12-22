@@ -57,11 +57,29 @@ jest.mock('@aws-sdk/client-apigatewaymanagementapi', () => ({
   DeleteConnectionCommand: jest.fn((args) => ({ __cmd: 'Delete', ...args })),
 }));
 
+jest.mock('../../src/handlers/admin-realtime/publish', () => ({ publish: jest.fn() }));
+
 const { sendResponse, checkAuthContext, logger } = require('/opt/base');
+const { publish } = require('../../src/handlers/admin-realtime/publish');
 const db = require('../../src/handlers/waiting-room/utils/dynamodb');
 // CloudFrontClient import not needed directly — we use mockCFSend
 
 const NOW_UNIX = 1700000000;
+
+// Env that makes notifyWaitingRoomChanged publish; handlers under test then call the mocked publish.
+const withAdminFeed = () => {
+  beforeEach(() => {
+    process.env.ADMIN_REALTIME_TABLE_NAME = 'AdminRealtimeTable';
+    process.env.ADMIN_REALTIME_MANAGEMENT_ENDPOINT = 'https://admin-ws.example.com/ws';
+    publish.mockResolvedValue({ sent: 1, failed: 0, gone: 0, expired: 0 });
+  });
+  afterEach(() => {
+    delete process.env.ADMIN_REALTIME_TABLE_NAME;
+    delete process.env.ADMIN_REALTIME_MANAGEMENT_ENDPOINT;
+  });
+};
+const queueChanged = (id, offering = 'dayuse') => ['waitingRoom', { type: 'changed', id, data: { offering } }];
+
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -172,6 +190,30 @@ describe('create-queues handler', () => {
     expect(body.data.created).toHaveLength(2);
     expect(body.data.errors).toHaveLength(0);
     expect(db.createQueueMeta).toHaveBeenCalledTimes(2);
+  });
+
+  describe('admin realtime feed', () => {
+    withAdminFeed();
+
+    it('sends one event for the offering when queues are created', async () => {
+      db.createQueueMeta.mockResolvedValue({});
+      await handler({ body: JSON.stringify(validBody) });
+      expect(publish.mock.calls).toEqual([queueChanged('QUEUE#golden-ears#camping#standard-sites#2025-06-15')]);
+    });
+
+    it('sends nothing when no queue was created', async () => {
+      db.createQueueMeta.mockRejectedValue(new Error('DDB error'));
+      const res = await handler({ body: JSON.stringify(validBody) });
+      expect(res.statusCode).toBe(400);
+      expect(publish).not.toHaveBeenCalled();
+    });
+
+    it('still creates the queues when the feed fails', async () => {
+      db.createQueueMeta.mockResolvedValue({});
+      publish.mockRejectedValue(new Error('feed down'));
+      const res = await handler({ body: JSON.stringify(validBody) });
+      expect(res.statusCode).toBe(200);
+    });
   });
 
   it('returns 400 when required fields missing', async () => {
@@ -364,6 +406,32 @@ describe('close-queue handler', () => {
     expect(db.updateQueueMetaStatus).not.toHaveBeenCalled();
   });
 
+  describe('admin realtime feed', () => {
+    withAdminFeed();
+    const closeIt = () => handler({ pathParameters: { queueId: encodeURIComponent(queueId) } });
+
+    it('tells admin pages when a queue is closed', async () => {
+      db.getQueueMeta.mockResolvedValue({ queueStatus: 'releasing' });
+      db.queryQueueEntries.mockResolvedValue([]);
+      await closeIt();
+      expect(publish.mock.calls).toEqual([queueChanged(queueId)]);
+    });
+
+    it('sends nothing when the queue was already closed', async () => {
+      db.getQueueMeta.mockResolvedValue({ queueStatus: 'closed' });
+      await closeIt();
+      expect(publish).not.toHaveBeenCalled();
+    });
+
+    it('sends nothing when closing fails', async () => {
+      db.getQueueMeta.mockResolvedValue({ queueStatus: 'releasing' });
+      db.updateQueueMetaStatus.mockRejectedValue(new Error('DDB error'));
+      const res = await closeIt();
+      expect(res.statusCode).toBe(500);
+      expect(publish).not.toHaveBeenCalled();
+    });
+  });
+
   it('returns 400 when queueId missing', async () => {
     const res = await handler({ pathParameters: {} });
     expect(res.statusCode).toBe(400);
@@ -417,6 +485,34 @@ describe('delete-queue handler', () => {
       { pk: queueId, sk: 'ENTRY#user1' },
       { pk: queueId, sk: 'ENTRY#user2' },
     ]);
+  });
+
+  describe('admin realtime feed', () => {
+    withAdminFeed();
+    const deleteIt = () => handler({ pathParameters: { queueId: encodeURIComponent(queueId) } });
+
+    it('tells admin pages when a queue is deleted', async () => {
+      db.getQueueMeta.mockResolvedValue({ queueStatus: 'closed' });
+      db.queryQueueEntries.mockResolvedValue([]);
+      await deleteIt();
+      expect(publish.mock.calls).toEqual([queueChanged(queueId)]);
+    });
+
+    it('sends nothing when the queue is not deletable', async () => {
+      db.getQueueMeta.mockResolvedValue({ queueStatus: 'releasing' });
+      const res = await deleteIt();
+      expect(res.statusCode).toBe(409);
+      expect(publish).not.toHaveBeenCalled();
+    });
+
+    it('sends nothing when the delete fails', async () => {
+      db.getQueueMeta.mockResolvedValue({ queueStatus: 'closed' });
+      db.queryQueueEntries.mockResolvedValue([]);
+      db.deleteQueueMeta.mockRejectedValue(new Error('DDB error'));
+      const res = await deleteIt();
+      expect(res.statusCode).toBe(500);
+      expect(publish).not.toHaveBeenCalled();
+    });
   });
 
   it('returns 409 for queue in non-deletable status', async () => {
@@ -925,6 +1021,51 @@ describe('toggle-mode2 handler', () => {
 
     it.each([15, 180])('accepts stayOnMinutes %p', async (stayOnMinutes) => {
       expect((await activate({ stayOnMinutes })).statusCode).toBe(200);
+    });
+  });
+
+  describe('admin realtime feed', () => {
+    const changed = (id, offering = 'dayuse') => ['waitingRoom', { type: 'changed', id, data: { offering } }];
+
+    beforeEach(() => {
+      process.env.ADMIN_REALTIME_TABLE_NAME = 'AdminRealtimeTable';
+      process.env.ADMIN_REALTIME_MANAGEMENT_ENDPOINT = 'https://admin-ws.example.com/ws';
+      publish.mockResolvedValue({ sent: 1, failed: 0, gone: 0, expired: 0 });
+    });
+    afterEach(() => {
+      delete process.env.ADMIN_REALTIME_TABLE_NAME;
+      delete process.env.ADMIN_REALTIME_MANAGEMENT_ENDPOINT;
+      delete process.env.BACKCOUNTRY_VIEWER_FUNCTION_NAME;
+    });
+
+    it('tells admin pages when Mode 2 turns on, naming the queue', async () => {
+      const res = await handler({ body: JSON.stringify({ active: true }) });
+      expect(publish.mock.calls).toEqual([changed(JSON.parse(res.body).data.queueId)]);
+    });
+
+    it('tells admin pages when Mode 2 turns off, naming the queue it closed', async () => {
+      db.getActiveMode2QueueId.mockResolvedValue('QUEUE#MODE2#global#1#2023-11-13');
+      await handler({ body: JSON.stringify({ active: false }) });
+      expect(publish.mock.calls).toEqual([changed('QUEUE#MODE2#global#1#2023-11-13')]);
+    });
+
+    it('names the offering when Mode 2 turns off with no active queue', async () => {
+      process.env.BACKCOUNTRY_VIEWER_FUNCTION_NAME = 'bc-viewer';
+      await handler({ body: JSON.stringify({ active: false, offering: 'backcountry' }) });
+      expect(publish.mock.calls).toEqual([changed('backcountry', 'backcountry')]);
+    });
+
+    it('sends nothing when turning on fails', async () => {
+      mockCFSend.mockRejectedValue(new Error('CF error'));
+      await handler({ body: JSON.stringify({ active: true }) });
+      expect(publish).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])('still switches Mode 2 (active: %p) when the feed fails', async (active) => {
+      publish.mockRejectedValue(new Error('feed down'));
+      const res = await handler({ body: JSON.stringify({ active }) });
+      expect(res.statusCode).toBe(200);
+      expect(JSON.parse(res.body).data.active).toBe(active);
     });
   });
 

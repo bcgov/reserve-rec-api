@@ -227,7 +227,7 @@ describe('AdminRealtimeStack', () => {
       TRANSACTIONAL_DATA_TABLE_NAME: 'TransTable',
       REALTIME_STAFF_ADDED_ENABLED: 'false',
     });
-    expect(JSON.stringify(publisherEnv.WEBSOCKET_MANAGEMENT_ENDPOINT)).toMatch(/https:\/\/.*\/ws/);
+    expect(JSON.stringify(publisherEnv.ADMIN_REALTIME_MANAGEMENT_ENDPOINT)).toMatch(/https:\/\/.*\/ws/);
   });
 
   it('throttles the stage, with a separate higher limit on $connect', () => {
@@ -271,7 +271,7 @@ describe('AdminRealtimeStack', () => {
       expect(statements.some((s) => [].concat(s.Action).includes('execute-api:ManageConnections'))).toBe(true);
     }
     // Without the endpoint the SDK closes nothing on this API, so the socket stays open but silent
-    const endpoint = (file) => fnByFile(template, files, file).props.Environment.Variables.WEBSOCKET_MANAGEMENT_ENDPOINT;
+    const endpoint = (file) => fnByFile(template, files, file).props.Environment.Variables.ADMIN_REALTIME_MANAGEMENT_ENDPOINT;
     expect(endpoint('publisher.js')).toBeDefined();
     expect(endpoint('subscribe.js')).toEqual(endpoint('publisher.js'));
     expect(endpoint('recheck.js')).toEqual(endpoint('publisher.js'));
@@ -343,7 +343,7 @@ describe('AdminRealtimeStack', () => {
     const env = fnByFile(template, files, 'publisher.js').props.Environment.Variables;
     expect(JSON.parse(env.REALTIME_SOURCES)).toEqual({ TransTable: 'transactional' });
     const { TOPICS } = require('../../src/handlers/admin-realtime/topics');
-    expect(Object.values(TOPICS).map((t) => t.source)).toEqual(['transactional']);
+    expect(Object.values(TOPICS).map((t) => t.source)).toEqual(['transactional', null]);
   });
 
   it('resolves a token table name inside REALTIME_SOURCES', async () => {
@@ -443,9 +443,9 @@ describe('AdminRealtimeStack', () => {
       },
     ]);
     const env = resources[dummyId].Properties.Environment.Variables;
-    expect(Object.keys(env).sort()).toEqual(['ADMIN_REALTIME_TABLE_NAME', 'WEBSOCKET_MANAGEMENT_ENDPOINT']);
+    expect(Object.keys(env).sort()).toEqual(['ADMIN_REALTIME_MANAGEMENT_ENDPOINT', 'ADMIN_REALTIME_TABLE_NAME']);
     expect(env.ADMIN_REALTIME_TABLE_NAME).toEqual({ Ref: tableId });
-    expect(JSON.stringify(env.WEBSOCKET_MANAGEMENT_ENDPOINT)).toMatch(/https:\/\/.*\/ws/);
+    expect(JSON.stringify(env.ADMIN_REALTIME_MANAGEMENT_ENDPOINT)).toMatch(/https:\/\/.*\/ws/);
     expect(stage.Properties.StageName).toBe('ws');
   });
 
@@ -481,7 +481,7 @@ describe('AdminRealtimeStack', () => {
     ]);
     expect(t.toJSON().Resources[dummyId].Properties.Environment.Variables).toEqual({
       ADMIN_REALTIME_TABLE_NAME: ssmParam('adminRealtimeTableName'),
-      WEBSOCKET_MANAGEMENT_ENDPOINT: ssmParam('wsManagementEndpoint'),
+      ADMIN_REALTIME_MANAGEMENT_ENDPOINT: ssmParam('wsManagementEndpoint'),
     });
   });
 

@@ -85,7 +85,14 @@ const customers = {
   },
 };
 
-const TOPICS = { customers };
+// Sent by the waiting room Lambdas (publish()); every waiting-room admin route is superadmin only.
+const waitingRoom = {
+  source: null,
+  minTier: 'superadmin',
+  audience: (_event, permissions) => isSuperAdmin(permissions),
+};
+
+const TOPICS = { customers, waitingRoom };
 
 function canSubscribe(topic, permissions) {
   if (!Object.hasOwn(TOPICS, topic)) return false;

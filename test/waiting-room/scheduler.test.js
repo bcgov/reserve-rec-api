@@ -24,7 +24,10 @@ jest.mock('../../src/handlers/waiting-room/utils/mode2', () => ({
   deactivateMode2: jest.fn(),
 }));
 
+jest.mock('../../src/handlers/admin-realtime/publish', () => ({ publish: jest.fn() }));
+
 const db = require('../../src/handlers/waiting-room/utils/dynamodb');
+const { publish } = require('../../src/handlers/admin-realtime/publish');
 const { activateMode2, deactivateMode2 } = require('../../src/handlers/waiting-room/utils/mode2');
 const { handler } = require('../../src/handlers/waiting-room/admin/mode2-scheduler');
 
@@ -355,5 +358,49 @@ describe('each offering', () => {
     await expect(handler()).rejects.toThrow('throttled');
     expect(activateMode2.mock.calls.map(([settings]) => settings.offering)).toEqual(['backcountry']);
     expect(bc.runs['2026-12-17'].on.result).toBe('ok');
+  });
+});
+
+// activateMode2 and deactivateMode2 publish their own change (tested with the toggle), and are mocked here.
+describe('admin realtime feed', () => {
+  const changed = ['waitingRoom', { type: 'changed', id: 'daily-1', data: { offering: 'dayuse' } }];
+
+  beforeEach(() => {
+    process.env.ADMIN_REALTIME_TABLE_NAME = 'AdminRealtimeTable';
+    process.env.ADMIN_REALTIME_MANAGEMENT_ENDPOINT = 'https://admin-ws.example.com/ws';
+    publish.mockResolvedValue({ sent: 1, failed: 0, gone: 0, expired: 0 });
+  });
+  afterEach(() => {
+    delete process.env.ADMIN_REALTIME_TABLE_NAME;
+    delete process.env.ADMIN_REALTIME_MANAGEMENT_ENDPOINT;
+  });
+
+  it('adds nothing of its own to a successful on', async () => {
+    at('2026-12-17T13:55:20Z');
+    await handler();
+    expect(activateMode2).toHaveBeenCalledTimes(1);
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  it('tells admin pages when a scheduled on is skipped', async () => {
+    turnedOnByHand({ autoOffAt: '2026-12-17T16:00:00.000Z' });
+    at('2026-12-17T13:55:20Z');
+    await handler();
+    expect(publish.mock.calls).toEqual([changed]);
+  });
+
+  it('tells admin pages when a scheduled on fails', async () => {
+    activateMode2.mockRejectedValueOnce(new Error('CloudFront throttled'));
+    at('2026-12-17T13:55:20Z');
+    await handler();
+    expect(publish.mock.calls).toEqual([changed]);
+  });
+
+  it('tells admin pages when a scheduled on is too close to its end time', async () => {
+    schedules = [{ ...daily, releaseMode: 'manual', firstReleaseAt: undefined, stayOnMinutes: 15 }];
+    at('2026-12-17T14:08:30Z');
+    await handler();
+    expect(activateMode2).not.toHaveBeenCalled();
+    expect(publish.mock.calls).toEqual([changed]);
   });
 });
