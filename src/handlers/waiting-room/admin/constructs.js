@@ -12,6 +12,7 @@ const targets = require('aws-cdk-lib/aws-events-targets');
 const { Duration, Stack } = require('aws-cdk-lib');
 const path = require('path');
 const { alarmName, eventMetricNamespace } = require('../../../../lib/helpers/event-metrics');
+const { grantRealtimePublish } = require('../../../../lib/admin-realtime-stack/admin-realtime-stack');
 
 const DEFAULT_NODE_RUNTIME = lambda.Runtime.NODEJS_22_X;
 
@@ -75,6 +76,7 @@ class AdminWaitingRoomConstruct extends LambdaConstruct {
 
     this.listQueuesFunction = makeAdminFn('listQueuesFunction', 'list-queues.js');
     this.createQueuesFunction = makeAdminFn('createQueuesFunction', 'create-queues.js');
+    grantRealtimePublish(this.createQueuesFunction);
 
     // Pushing queueClosed over the websocket fails with AccessDenied without this,
     // and callers only log that at debug (see waiting-room-stack.js's identical grant).
@@ -89,8 +91,10 @@ class AdminWaitingRoomConstruct extends LambdaConstruct {
 
     this.closeQueueFunction = makeAdminFn('closeQueueFunction', 'close-queue.js');
     grantWsManageConnections(this.closeQueueFunction);
+    grantRealtimePublish(this.closeQueueFunction);
 
     this.deleteQueueFunction = makeAdminFn('deleteQueueFunction', 'delete-queue.js');
+    grantRealtimePublish(this.deleteQueueFunction);
     this.queueMetricsFunction = makeAdminFn('queueMetricsFunction', 'queue-metrics.js');
 
     // Mode 2 on/off (utils/mode2.js) publishes the viewer functions and pushes
@@ -105,6 +109,7 @@ class AdminWaitingRoomConstruct extends LambdaConstruct {
     };
     const grantMode2Switch = (fn) => {
       grantWsManageConnections(fn);
+      grantRealtimePublish(fn);
       if (viewerFunctionName || frontDoorViewerFunctionName || backcountryViewerFunctionName) {
         fn.addToRolePolicy(new iam.PolicyStatement({
           actions: [
@@ -121,6 +126,7 @@ class AdminWaitingRoomConstruct extends LambdaConstruct {
     grantMode2Switch(this.toggleMode2Function);
 
     this.mode2SchedulesFunction = makeAdminFn('mode2SchedulesFunction', 'mode2-schedules.js');
+    grantRealtimePublish(this.mode2SchedulesFunction);
 
     // The scheduler is what turns Mode 2 off, so it alarms when it fails, crashes or stops running.
     const metricNamespace = eventMetricNamespace(Stack.of(scope).getDeploymentName());

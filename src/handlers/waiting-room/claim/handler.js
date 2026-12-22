@@ -1,7 +1,8 @@
 'use strict';
 
+const crypto = require('crypto');
 const { Exception, logger, sendResponse, getRequestClaimsFromEvent } = require('/opt/base');
-const { getQueueMeta, getQueueEntry } = require('../utils/dynamodb');
+const { getQueueMeta, getQueueEntry, setAdmissionId } = require('../utils/dynamodb');
 const { issueAdmission } = require('../utils/token');
 const { getHmacSigningKey } = require('../utils/secrets');
 
@@ -46,16 +47,19 @@ exports.handler = async (event, context) => {
     }
 
     // Capped at admissionExpiry so repeated claims cannot extend access past the window.
+    // Each claim gets a new admission id, so only the latest browser's cookie can book.
     const hmacKey = await getHmacSigningKey();
+    const admissionId = crypto.randomUUID();
     const admission = issueAdmission(
       userId,
       entry.facilityKey,
       entry.dateKey,
       hmacKey,
       ADMISSION_TTL_MINUTES,
-      entry.admissionExpiry
+      entry.admissionExpiry,
+      admissionId
     );
-    if (!admission) {
+    if (!admission || !(await setAdmissionId(queueId, userId, admissionId))) {
       throw new Exception('Admission expired', { code: 403, errorCode: 'EXPIRED' });
     }
 

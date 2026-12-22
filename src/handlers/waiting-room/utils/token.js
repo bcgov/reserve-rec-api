@@ -19,10 +19,10 @@ function generateToken(sub, facilityKey, dateKey, secretKey, ttlMinutes = 15) {
   return signToken(sub, facilityKey, dateKey, secretKey, now, now + ttlMinutes * 60);
 }
 
-function signToken(sub, facilityKey, dateKey, secretKey, iat, exp) {
+function signToken(sub, facilityKey, dateKey, secretKey, iat, exp, aid) {
   const nonce = crypto.randomBytes(16).toString('hex');
   const { off, m } = facilityScope(facilityKey);
-  const payload = { sid: sub, fk: facilityKey, dk: dateKey, off, m, iat, exp, nonce };
+  const payload = { sid: sub, fk: facilityKey, dk: dateKey, off, m, iat, exp, nonce, ...(aid && { aid }) };
   const payloadB64 = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const sig = crypto.createHmac('sha256', secretKey).update(payloadB64).digest('hex');
   return `${payloadB64}.${sig}`;
@@ -38,14 +38,15 @@ function signToken(sub, facilityKey, dateKey, secretKey, iat, exp) {
  * @param {string} secretKey - HMAC signing key from Secrets Manager
  * @param {number} ttlMinutes - Token TTL in minutes
  * @param {number} notAfter - Latest allowed expiry (epoch seconds)
+ * @param {string} [aid] - Admission id of the claim, matched against the entry at booking
  * @returns {{token: string, exp: number, cookie: string}|null} null if the window has closed
  */
-function issueAdmission(sub, facilityKey, dateKey, secretKey, ttlMinutes, notAfter) {
+function issueAdmission(sub, facilityKey, dateKey, secretKey, ttlMinutes, notAfter, aid) {
   const now = Math.floor(Date.now() / 1000);
   const exp = Math.min(now + ttlMinutes * 60, notAfter);
   // Also false for NaN, so a missing notAfter refuses rather than issuing uncapped.
   if (!(exp > now)) return null;
-  const token = signToken(sub, facilityKey, dateKey, secretKey, now, exp);
+  const token = signToken(sub, facilityKey, dateKey, secretKey, now, exp, aid);
   return { token, exp, cookie: admissionCookie(token, exp - now, facilityScope(facilityKey).off) };
 }
 
@@ -114,7 +115,8 @@ function parseAdmissionCookie(cookieHeader, offering = DAYUSE) {
 }
 
 function admissionCookie(token, maxAgeSeconds, offering) {
-  return `${OFFERING_IDS[offering].cookieName}=${token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${maxAgeSeconds}`;
+  // Lax so a link from another site still carries it; booking also needs the bearer token, so Strict adds no CSRF guard.
+  return `${OFFERING_IDS[offering].cookieName}=${token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}`;
 }
 
 /**

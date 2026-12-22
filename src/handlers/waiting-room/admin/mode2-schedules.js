@@ -13,6 +13,7 @@ const {
 const { nextRun, validateSchedule } = require('../utils/mode2-schedule');
 const { localDate, addDays } = require('../utils/local-time');
 const { DAYUSE, parseOffering } = require('../utils/offerings');
+const { notifyWaitingRoomChanged } = require('../utils/notify-admin');
 
 const RECENT_RUN_DAYS = 3;
 
@@ -50,6 +51,7 @@ async function create(body, adminId, nowMs) {
   };
   await putMode2Schedule(schedule);
   logger.info(`Mode 2 schedule ${schedule.scheduleId} created by ${adminId}`, { schedule });
+  await notifyWaitingRoomChanged({ offering, id: schedule.scheduleId });
   return sendResponse(201, { schedule }, 'Schedule created');
 }
 
@@ -76,12 +78,15 @@ async function update(scheduleId, body, adminId, nowMs) {
   };
   if (!(await putMode2Schedule(schedule, body.updatedAt))) throw stale;
   logger.info(`Mode 2 schedule ${scheduleId} updated by ${adminId}`, { schedule });
+  await notifyWaitingRoomChanged({ offering, id: scheduleId });
   return sendResponse(200, { schedule }, 'Schedule updated');
 }
 
 async function remove(scheduleId, adminId) {
-  if (!(await deleteMode2Schedule(scheduleId))) throw new Exception('Schedule not found', { code: 404 });
+  const deleted = await deleteMode2Schedule(scheduleId);
+  if (!deleted) throw new Exception('Schedule not found', { code: 404 });
   logger.info(`Mode 2 schedule ${scheduleId} deleted by ${adminId}`);
+  await notifyWaitingRoomChanged({ offering: deleted.offering ?? DAYUSE, id: scheduleId });
   return sendResponse(200, { scheduleId }, 'Schedule deleted');
 }
 

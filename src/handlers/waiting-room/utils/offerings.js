@@ -73,11 +73,6 @@ function queueOffering(queueId) {
   return facilityScope(String(queueId ?? '').split('#').slice(1, 4).join('#')).off;
 }
 
-/** A token's offering and mode; a token without `off` predates the claims and is read from its facility key. */
-function tokenScope(payload) {
-  return payload.off ? { off: payload.off, m: payload.m } : facilityScope(payload.fk);
-}
-
 /**
  * Whether a validated admission token covers a booking. Call only when admission is required,
  * that is when the facility's Mode 1 queue is open or the booking offering's Mode 2 is on.
@@ -87,7 +82,7 @@ function tokenScope(payload) {
  * @returns {{ok: true}|{ok: false, code: string}}
  */
 function admissionSatisfies(payload, { activityType, facilityKey, startDate, mode1Open }) {
-  const { off, m } = tokenScope(payload);
+  const { off, m } = payload;
   if (off !== offeringFor(activityType)) return { ok: false, code: 'OFFERING_MISMATCH' };
   if (mode1Open) {
     if (m !== 1) return { ok: false, code: 'MODE1_QUEUE_OPEN' };

@@ -18,6 +18,8 @@ const { generateToken } = require('../utils/token');
 const { getHmacSigningKey } = require('../utils/secrets');
 const { shuffleWithIpSpread } = require('../utils/shuffle');
 const { createConnectionPoster, pushPositions } = require('../utils/push');
+const { queueOffering } = require('../utils/offerings');
+const { notifyWaitingRoomChanged } = require('../utils/notify-admin');
 
 const MAX_ACTIVE_SESSIONS = parseInt(process.env.MAX_ACTIVE_SESSIONS || '100', 10);
 const RELEASE_BATCH_SIZE = parseInt(process.env.RELEASE_BATCH_SIZE || '50', 10);
@@ -138,12 +140,11 @@ async function handleMode2Release(queueId, queueMeta, force = false) {
 }
 
 /**
- * Release Lambda handler.
- * Invoked by Queue Monitor Lambda for each queue in 'releasing' state.
+ * Releases the next batch of a queue in 'releasing' state.
  *
- * Expected event: { queueId: "QUEUE#..." }
+ * Expected event: { queueId: "QUEUE#...", force?: true }
  */
-exports.handler = async (event, context) => {
+async function release(event) {
   const queueId = event?.queueId;
   logger.info('WaitingRoom RELEASE:', { queueId });
 
@@ -254,4 +255,13 @@ exports.handler = async (event, context) => {
     logger.error('WaitingRoom RELEASE error:', err);
     throw err;
   }
+}
+
+/** Invoked by the Queue Monitor, Cleanup and admin release-mode2 Lambdas. Admin pages refetch when a release changed something. */
+exports.handler = async (event) => {
+  const result = await release(event);
+  if ((result.status === 'released' && result.admitted > 0) || result.status === 'closed') {
+    await notifyWaitingRoomChanged({ offering: queueOffering(result.queueId), id: result.queueId });
+  }
+  return result;
 };

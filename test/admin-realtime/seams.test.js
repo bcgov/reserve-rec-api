@@ -101,7 +101,7 @@ jest.mock('/opt/base', () => ({
 process.env.ADMIN_REALTIME_TABLE_NAME = 'AdminRealtimeTable';
 process.env.TRANSACTIONAL_DATA_TABLE_NAME = 'TxTable';
 process.env.REFERENCE_DATA_TABLE_NAME = 'RefTable';
-process.env.WEBSOCKET_MANAGEMENT_ENDPOINT = 'https://abc.execute-api.ca-central-1.amazonaws.com/ws';
+process.env.ADMIN_REALTIME_MANAGEMENT_ENDPOINT = 'https://abc.execute-api.ca-central-1.amazonaws.com/ws';
 process.env.ADMIN_USER_POOL_ID = 'ca-central-1_abc';
 process.env.ADMIN_USER_POOL_CLIENT_ID = 'client';
 process.env.REALTIME_SOURCES = JSON.stringify({ TxTable: 'transactional' });
@@ -113,6 +113,7 @@ const subscribe = require('../../src/handlers/admin-realtime/subscribe');
 const disconnect = require('../../src/handlers/admin-realtime/disconnect');
 const publisher = require('../../src/handlers/admin-realtime/publisher');
 const recheck = require('../../src/handlers/admin-realtime/recheck');
+const { notifyWaitingRoomChanged } = require('../../src/handlers/waiting-room/utils/notify-admin');
 
 const SUPERADMIN_GROUP = 'ca-central-1_abc-AdminIdentityStack-SuperAdminGroup';
 const rows = (name) => mockTables.get(name) ?? new Map();
@@ -269,6 +270,24 @@ describe('admin realtime: connect -> subscribe -> publisher', () => {
     expect(rows('AdminRealtimeTable').size).toBe(0);
     expect(result).toEqual({ batchItemFailures: [] });
     expect(mockPosts).toEqual([]);
+  });
+
+  test('a waiting room change from a Lambda reaches the subscribed superadmin, and staff cannot subscribe', async () => {
+    process.env.REALTIME_STAFF_ADDED_ENABLED = 'true';
+    admin('tok-super', 'sub-super', null);
+    admin('tok-staff', 'sub-staff', { PARK1: 'staff' });
+    await connectAs('tok-super', 'c-super');
+    await connectAs('tok-staff', 'c-staff');
+    expect(JSON.parse((await subscribeTo('c-super', 'waitingRoom')).body)).toEqual({ type: 'subscribed', topic: 'waitingRoom' });
+    expect(JSON.parse((await subscribeTo('c-staff', 'waitingRoom')).body)).toEqual({ type: 'error', code: 'forbidden' });
+    jest.spyOn(Date, 'now').mockReturnValue(1760000000000);
+
+    await notifyWaitingRoomChanged({ offering: 'backcountry', id: 'QUEUE#MODE2#backcountry#1#2026-12-17' });
+
+    expect(mockPosts).toEqual([{
+      connectionId: 'c-super',
+      message: { v: 1, topic: 'waitingRoom', type: 'changed', id: 'QUEUE#MODE2#backcountry#1#2026-12-17', at: 1760000000000, data: { offering: 'backcountry' } },
+    }]);
   });
 
   test('a connection the gateway reports gone is cleaned up by the publisher', async () => {

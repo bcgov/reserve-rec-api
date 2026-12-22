@@ -34,7 +34,6 @@ const backcountryBooking = { activityType: 'backcountryCamp', facilityKey: 'park
 
 const mode1Token = (fk, off) => ({ fk, dk: '2026-07-01', off, m: 1 });
 const mode2Token = { fk: 'MODE2#global#1', dk: '', off: 'dayuse', m: 2 };
-const legacyMode2Token = { fk: 'MODE2#global#1', dk: '' };
 
 describe('admissionSatisfies', () => {
   it('refuses a backcountry token for a day-use booking', () => {
@@ -48,9 +47,7 @@ describe('admissionSatisfies', () => {
 
   it('refuses a backcountry Mode 2 token for a day-use booking, and accepts it for backcountry', () => {
     const backcountryMode2 = { fk: 'MODE2#backcountry#1', dk: '', off: 'backcountry', m: 2 };
-    const legacyShaped = { fk: 'MODE2#backcountry#1', dk: '' };
     expect(admissionSatisfies(backcountryMode2, { ...dayUseBooking, mode1Open: false }).code).toBe('OFFERING_MISMATCH');
-    expect(admissionSatisfies(legacyShaped, { ...dayUseBooking, mode1Open: false }).code).toBe('OFFERING_MISMATCH');
     expect(admissionSatisfies(backcountryMode2, { ...backcountryBooking, mode1Open: false }).ok).toBe(true);
   });
 
@@ -61,14 +58,8 @@ describe('admissionSatisfies', () => {
     expect(admissionSatisfies(mode2Token, booking).ok).toBe(true);
   });
 
-  it('reads a legacy Mode 2 token as day use', () => {
-    expect(admissionSatisfies(legacyMode2Token, { ...dayUseBooking, mode1Open: false }).ok).toBe(true);
-    expect(admissionSatisfies(legacyMode2Token, { ...backcountryBooking, mode1Open: false }).code).toBe('OFFERING_MISMATCH');
-  });
-
-  it('reads a legacy Mode 1 token from its facility key', () => {
-    const legacy = { fk: 'park#backcountryCamp#1', dk: '2026-07-01' };
-    expect(admissionSatisfies(legacy, { ...backcountryBooking, mode1Open: true }).ok).toBe(true);
+  it('refuses a token without an offering claim', () => {
+    expect(admissionSatisfies({ fk: 'MODE2#global#1', dk: '' }, { ...dayUseBooking, mode1Open: false }).code).toBe('OFFERING_MISMATCH');
   });
 
   it('refuses a Mode 2 token while the facility has an open Mode 1 queue', () => {
