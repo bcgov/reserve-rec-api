@@ -186,8 +186,11 @@ describe('settings in the synthesized dev templates', () => {
       'custom:city', 'custom:country', 'custom:licensePlate', 'custom:mobilePhone', 'custom:postalCode',
       'custom:province', 'custom:pwUpdate', 'custom:secondaryNumber', 'custom:streetAddress',
       'custom:unitNumber', 'custom:vehicleRegLocale',
-      'email', 'email_verified', 'given_name', 'family_name', 'address', 'phone_number',
+      'email', 'given_name', 'family_name', 'address', 'phone_number',
     ]));
+    // Cognito refuses these in a client write list ("Invalid write attributes specified")
+    expect(write).not.toContain('email_verified');
+    expect(write).not.toContain('phone_number_verified');
   });
 
   it('refuses a client write list that names a migration attribute', () => {
@@ -195,9 +198,10 @@ describe('settings in the synthesized dev templates', () => {
 
     expect(() => publicClientWriteAttributes(['city', 'custom:migrationPending'])).toThrow(/migrationPending/);
     expect(() => publicClientWriteAttributes(undefined)).toThrow(/must be a list/);
-    expect(publicClientWriteAttributes(['custom:city', 'city']).attributes()).toEqual(
-      expect.arrayContaining(['custom:city', 'email', 'email_verified']),
-    );
+    const attributes = publicClientWriteAttributes(['custom:city', 'city']).attributes();
+    expect(attributes).toEqual(expect.arrayContaining(['custom:city', 'email']));
+    expect(attributes).not.toContain('email_verified');
+    expect(attributes).not.toContain('phone_number_verified');
   });
 
   describe('payment functions', () => {
