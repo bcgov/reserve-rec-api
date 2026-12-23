@@ -1,7 +1,9 @@
 'use strict';
 
-const { Exception, logger, sendResponse } = require('/opt/base');
+const { Exception, logger, sendResponse, checkAuthContext } = require('/opt/base');
 const { getQueueMeta, queryQueueEntries, deleteQueueMeta, batchDeleteItems } = require('../utils/dynamodb');
+const { queueOffering } = require('../utils/offerings');
+const { notifyWaitingRoomChanged } = require('../utils/notify-admin');
 
 const SAFE_TO_DELETE_STATUSES = ['pre-open', 'closed'];
 
@@ -9,6 +11,8 @@ exports.handler = async (event) => {
   logger.info('WaitingRoom admin DELETE-QUEUE');
 
   try {
+    checkAuthContext(event, 'superadmin');
+
     const queueId = event?.pathParameters?.queueId
       ? decodeURIComponent(event.pathParameters.queueId)
       : null;
@@ -40,6 +44,7 @@ exports.handler = async (event) => {
     await deleteQueueMeta(queueId);
 
     logger.info(`Deleted queue ${queueId} (${entries.length} entries removed)`);
+    await notifyWaitingRoomChanged({ offering: queueOffering(queueId), id: queueId });
 
     return sendResponse(200, { deleted: true, queueId, entriesRemoved: entries.length }, 'Queue deleted');
 

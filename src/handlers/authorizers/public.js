@@ -1,9 +1,9 @@
 // Authorizer for public API access
 
-const { logger, getClientIp } = require('/opt/base');
+const { logger, getClientIp, redactEvent, redactHeaders } = require('/opt/base');
 const { authorizeAll, generatePolicy, getDenyPolicy, parseToken, validateToken, handleContextAndAPIKey } = require('./methods');
 const { getOne } = require('/opt/dynamodb');
-const { adminGetUser } = require('/opt/cognito');
+const { getAccountStatus } = require('/opt/accountStatus');
 const { CognitoJwtVerifier } = require('aws-jwt-verify');
 const { checkNetworks } = require('./tokenNetworks');
 
@@ -18,23 +18,6 @@ const accountStatusCache = new Map();
 function isAvailabilityRead(methodArn) {
   const [, , method, resource] = (methodArn || '').split(':').slice(5).join(':').split('/');
   return method === 'GET' && AVAILABILITY_RESOURCES.includes(resource);
-}
-
-function isBcsc(identities) {
-  try {
-    const parsed = JSON.parse(identities || '[]');
-    return Array.isArray(parsed) && parsed.some((id) => id.providerName === 'BCSC');
-  } catch {
-    return false;
-  }
-}
-
-// Cognito resets email_verified on every BCSC login, so BCSC accounts count as verified.
-function accountActive(user, sub) {
-  const attrs = user?.UserAttributes || [];
-  const get = (name) => attrs.find((a) => a.Name === name)?.Value;
-  if (get('sub') !== sub || user.Enabled === false) return false;
-  return get('email_verified') === 'true' || isBcsc(get('identities'));
 }
 
 function isThrottled(error) {
@@ -55,14 +38,13 @@ async function isAccountActive(userPoolId, payload) {
 
   let active;
   try {
-    active = accountActive(await adminGetUser(userPoolId, payload.username || payload.sub), payload.sub);
+    active = (await getAccountStatus(userPoolId, payload.sub, payload.username)).status === 'active';
   } catch (error) {
     if (isThrottled(error)) {
       logger.warn('Account status check throttled; allowing', { sub: payload.sub });
       return true;
     }
-    if (error?.cause?.name !== 'UserNotFoundException') throw error;
-    active = false;
+    throw error;
   }
   accountStatusCache.delete(payload.sub);
   if (accountStatusCache.size >= ACCOUNT_STATUS_CACHE_MAX) {
@@ -70,39 +52,6 @@ async function isAccountActive(userPoolId, payload) {
   }
   accountStatusCache.set(payload.sub, { active, expires: now + (active ? ACCOUNT_STATUS_TTL_MS : INACTIVE_STATUS_TTL_MS) });
   return active;
-}
-
-/**
- * Parses the bcparks-admission cookie value from a Cookie header string.
- * Returns the raw token string or null.
- */
-function parseAdmissionCookie(cookieHeader) {
-  if (!cookieHeader) return null;
-  const cookies = cookieHeader.split(';');
-  for (const cookie of cookies) {
-    const idx = cookie.indexOf('=');
-    if (idx === -1) continue;
-    if (cookie.slice(0, idx).trim() === 'bcparks-admission') {
-      return cookie.slice(idx + 1).trim();
-    }
-  }
-  return null;
-}
-
-/**
- * Decodes the base64url payload from an admission token WITHOUT HMAC validation.
- * Used only to extract context fields for downstream Lambdas.
- * The booking handler performs full HMAC validation.
- */
-function decodeAdmissionPayload(tokenStr) {
-  if (!tokenStr) return null;
-  const dot = tokenStr.indexOf('.');
-  if (dot === -1) return null;
-  try {
-    return JSON.parse(Buffer.from(tokenStr.slice(0, dot), 'base64url').toString('utf8'));
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -175,20 +124,14 @@ function getAuthorizationToken(normalizedEvent) {
 }
 
 exports.handler = async function (event, context, callback) {
-  logger.debug('Public Authorizer:', JSON.stringify(event));
+  logger.debug('Public Authorizer:', JSON.stringify(redactEvent(event)));
 
   // Normalize the event format
   const normalizedEvent = normalizeAuthorizerEvent(event);
   logger.debug(`Normalized event authorizer type: ${normalizedEvent.authorizerType}`);
 
-  // Parse admission cookie early so it's available in both try and catch paths.
-  // NOTE: Only decodes the payload — does NOT validate HMAC signature.
-  // Full HMAC validation is performed by the booking handler.
-  const cookieStr = normalizedEvent.headers?.cookie || normalizedEvent.headers?.Cookie || '';
-  const admissionToken = parseAdmissionCookie(cookieStr);
-  const admissionPayload = admissionToken ? decodeAdmissionPayload(admissionToken) : null;
   logger.debug(`Normalized event payload version: ${JSON.stringify(normalizedEvent.payloadVersion)}`);
-  logger.debug(`Normalized headers: ${JSON.stringify(normalizedEvent.headers)}`);
+  logger.debug(`Normalized headers: ${JSON.stringify(redactHeaders(normalizedEvent.headers))}`);
 
   // Get config creds
   let config = {
@@ -214,6 +157,13 @@ exports.handler = async function (event, context, callback) {
     });
   }
 
+  // Parse the methodArn to construct wildcard policy (outside the try: the catch needs it)
+  const arnPrefix = normalizedEvent.methodArn.split(':').slice(0, 6);
+  const joinedArnPrefix = arnPrefix.slice(0, 5).join(':');
+  const apiIDString = arnPrefix[5];
+  const apiString = apiIDString.split('/')[0];
+  const fullAPIMethods = joinedArnPrefix + ':' + apiString + '/*';
+
   try {
     const headers = normalizedEvent.headers;
     const authorization = getAuthorizationToken(normalizedEvent);
@@ -234,13 +184,6 @@ exports.handler = async function (event, context, callback) {
       logger.error(`CLIENT_ID set: ${!!config.PUBLIC_USER_POOL_CLIENT_ID}`);
     }
     logger.info("============================");
-
-    // Parse the methodArn to construct wildcard policy
-    const arnPrefix = normalizedEvent.methodArn.split(':').slice(0, 6);
-    const joinedArnPrefix = arnPrefix.slice(0, 5).join(':');
-    const apiIDString = arnPrefix[5];
-    const apiString = apiIDString.split('/')[0];
-    const fullAPIMethods = joinedArnPrefix + ':' + apiString + '/*';
 
     // Attempt to parse and validate token if present
     let payload = null;
@@ -311,14 +254,6 @@ exports.handler = async function (event, context, callback) {
     let authResponse = generatePolicy('public', 'Allow', fullAPIMethods);
     authResponse = handleContextAndAPIKey(authResponse, payload, headers, isAuthenticated);
 
-    // Attach admission cookie context (unverified — HMAC validation in booking handler)
-    authResponse.context = {
-      ...authResponse.context,
-      admissionPresent: admissionToken ? 'true' : 'false',
-      admissionFacilityKey: admissionPayload?.fk || '',
-      admissionDateKey: admissionPayload?.dk || '',
-    };
-
     logger.debug('Final authResponse', JSON.stringify(authResponse));
     return authResponse;
 
@@ -327,12 +262,6 @@ exports.handler = async function (event, context, callback) {
     // For public API, allow requests even on error but mark as guest
     let authResponse = generatePolicy('public', 'Allow', fullAPIMethods);
     authResponse = handleContextAndAPIKey(authResponse, null, normalizedEvent.headers, false);
-    authResponse.context = {
-      ...authResponse.context,
-      admissionPresent: admissionToken ? 'true' : 'false',
-      admissionFacilityKey: admissionPayload?.fk || '',
-      admissionDateKey: admissionPayload?.dk || '',
-    };
     return authResponse;
   }
 };

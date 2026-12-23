@@ -1,6 +1,14 @@
 // In-memory stand-in for DynamoDBClient.send covering GetItem, PutItem and BatchWriteItem.
 const { marshall, unmarshall } = require('@aws-sdk/util-dynamodb');
 
+// Only `attribute_not_exists(a)` and `a = :v`; anything else fails loudly.
+function conditionHolds(existing, { ConditionExpression: expr, ExpressionAttributeValues: values }) {
+  let m;
+  if ((m = /^attribute_not_exists\((\w+)\)$/.exec(expr))) return !existing?.[m[1]];
+  if ((m = /^(\w+) = (:\w+)$/.exec(expr))) return JSON.stringify(existing?.[m[1]]) === JSON.stringify(values[m[2]]);
+  throw new Error(`memoryDynamo: unsupported condition ${expr}`);
+}
+
 function memoryDynamo() {
   const tables = {};
   const rows = (table) => (tables[table] ||= new Map());
@@ -14,6 +22,9 @@ function memoryDynamo() {
         return item ? { Item: item } : {};
       }
       case 'PutItemCommand':
+        if (input.ConditionExpression && !conditionHolds(rows(input.TableName).get(keyOf(input.Item)), input)) {
+          throw Object.assign(new Error('The conditional request failed'), { name: 'ConditionalCheckFailedException' });
+        }
         rows(input.TableName).set(keyOf(input.Item), input.Item);
         return {};
       case 'BatchWriteItemCommand':

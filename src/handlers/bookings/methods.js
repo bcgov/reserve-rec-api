@@ -14,17 +14,24 @@ const {
 const { snsPublishCommand, snsPublishSend } = require("/opt/sns");
 const { Exception, logger } = require("/opt/base");
 const { genericRefusal, refused } = require("./refusals");
+const { validateBookingDates } = require("./dates");
 const { sendConfirmationEmail, sendCancellationEmail } = require("../../../lib/handlers/emailDispatch/utils");
 const {
   getActivityByActivityId,
   getActivitiesByCollectionId,
 } = require("../activities/methods");
+const {
+  getFacilityByFacilityId,
+} = require("../facilities/methods");
 const { getAndAttachNestedProperties, quickApiPutHandler, quickApiUpdateHandler } = require("../../common/data-utils");
+const { getRelationshipsByGsipk } = require("../../common/relationship-utils");
+const { facilityKeysFromLinks } = require("../../common/facility-keys");
 const {
   DEFAULT_PRICE,
   DEFAULT_TRANSACTION_FEE_PERCENT,
   DEFAULT_TAX_PERCENT,
   BOOKING_STATUSES,
+  CURRENT_WAIVER_VERSION,
 } = require("../../common/data-constants");
 const { PUBLIC_PRODUCTDATE_PROJECTIONS } = require("../productDates/configs");
 const { fetchProductDates } = require("../productDates/methods");
@@ -166,6 +173,119 @@ async function requireReviewClear(userId) {
   if (REVIEW_REFUSED_STATES.has(user?.review?.state)) {
     throw genericRefusal('hold_gate');
   }
+}
+
+/**
+ * Check if any of the booking's facilities require a waiver.
+ * Checks all facilities in the booking's facilityKeys array.
+ * Returns true if ANY facility has winterLiabilityWaiver === true.
+ * @param {Array<string>} facilityKeys - Array of facility keys in format 'collectionId::facilityType::facilityId'
+ * @returns {Promise<boolean>} True if any facility has winterLiabilityWaiver === true
+ */
+async function anyFacilityRequiresWaiver(facilityKeys) {
+  try {
+    logger.debug('anyFacilityRequiresWaiver called with facilityKeys:', { facilityKeys });
+    
+    if (!Array.isArray(facilityKeys) || facilityKeys.length === 0) {
+      logger.debug('No facility keys provided');
+      return false;
+    }
+
+    // Check each facility key
+    for (const facilityKey of facilityKeys) {
+      const [collectionId, facilityType, facilityId] = facilityKey.split('::');
+      
+      if (!collectionId || !facilityType || !facilityId) {
+        logger.warn('Invalid facility key format', { facilityKey });
+        continue;
+      }
+
+      logger.debug('Fetching facility', { collectionId, facilityType, facilityId });
+      
+      const facility = await getFacilityByFacilityId(collectionId, facilityType, facilityId);
+
+      logger.debug('Facility data:', { 
+        facilityKey,
+        winterLiabilityWaiver: facility?.winterLiabilityWaiver,
+        facilityFound: Boolean(facility)
+      });
+
+      // If ANY facility requires a waiver, return true immediately
+      if (facility?.winterLiabilityWaiver === true) {
+        logger.debug('Facility requires waiver, returning true', { facilityKey });
+        return true;
+      }
+    }
+
+    logger.debug('No facilities require waiver, returning false');
+    return false;
+  } catch (error) {
+    logger.warn('Failed to check facility waiver requirements', {
+      facilityKeys,
+      error: error?.message
+    });
+    throw error;
+  }
+}
+
+/**
+ * Validate waiver acceptance if the facility requires it.
+ * Returns the validated waiver object with server-generated timestamp, or null if no waiver required.
+ * 
+ * @param {boolean} facilityRequiresWaiver - Whether any facility in the booking requires a waiver
+ * @param {object} props - Request body containing waiver data
+ * @param {number} queryTime - Server timestamp in milliseconds
+ * @returns {object|null} Validated waiver object { waiverAccepted, waiverVersion, acceptedAt } or null
+ * @throws {Exception} 400 if waiver required but invalid/missing
+ */
+function validateWaiverIfRequired(facilityRequiresWaiver, props, queryTime) {
+  logger.debug('validateWaiverIfRequired called', { 
+    facilityRequiresWaiver,
+    hasWaiverInProps: Boolean(props?.waiver)
+  });
+
+  if (!facilityRequiresWaiver) {
+    logger.debug('Facility does not require waiver, returning null');
+    return null;
+  }
+
+  const waiver = props?.waiver;
+
+  if (!waiver) {
+    logger.debug('Waiver required but not provided in props');
+    throw refused(
+      'waiver_required',
+      'Waiver acceptance is required for this facility'
+    );
+  }
+
+  if (waiver.waiverAccepted !== true) {
+    logger.debug('Waiver provided but not accepted');
+    throw refused(
+      'waiver_not_accepted',
+      'Waiver acceptance must be true to complete this booking'
+    );
+  }
+
+  if (waiver.waiverVersion !== CURRENT_WAIVER_VERSION) {
+    logger.debug('Waiver version mismatch', { 
+      expected: CURRENT_WAIVER_VERSION, 
+      received: waiver.waiverVersion 
+    });
+    throw refused(
+      'waiver_version_mismatch',
+      `Invalid waiver version. Expected: ${CURRENT_WAIVER_VERSION}, received: ${waiver.waiverVersion}`
+    );
+  }
+
+  const validatedWaiver = {
+    waiverAccepted: true,
+    waiverVersion: CURRENT_WAIVER_VERSION,
+    acceptedAt: new Date(queryTime).toISOString()
+  };
+  
+  logger.debug('Waiver validated successfully', { validatedWaiver });
+  return validatedWaiver;
 }
 
 /**
@@ -923,6 +1043,14 @@ async function createBooking(props) {
       throw refused('not_found', `No ProductDates found for Product (CollectionID: ${collectionId}, Type: ${activityType}, ID: ${activityId}, ProductID: ${productId})`, 404);
     }
 
+    // The fetch is a string range on sk, so the dates it returns must be the dates the
+    // queue, hold and duplicate checks above were keyed on.
+    const lastDate = props.endDate || props.startDate;
+    if (!productDates.some(({ date }) => date === props.startDate)
+      || productDates.some(({ date }) => date < props.startDate || date > lastDate)) {
+      throw refused('invalid', 'The requested dates do not match the dates available for this product');
+    }
+
     // === Validate the booking request against the Product and ProductDate data ===
     await validateBookingRequest(product, productDates, props);
 
@@ -1057,6 +1185,33 @@ function createInventoryRequests(assetRef, productDates, invQuantity) {
   }
 }
 
+/**
+ * The facilities a booking covers, as `<collectionId>::<facilityType>::<facilityId>` keys.
+ * An activity with one facility or none needs no request keys (none gives `[]`); a multi-facility one must name some of its own.
+ */
+async function resolveBookingFacilityKeys({ collectionId, activityType, activityId, facilityKeys: requested }) {
+  const activity = `${collectionId}::${activityType}::${activityId}`;
+  const res = await getRelationshipsByGsipk(`rel::activity::${activity}`, "facility", { paginated: false });
+  const { keys, skipped } = facilityKeysFromLinks(res?.items);
+
+  if (skipped.length > 0) {
+    logger.warn(`Activity ${activity} has facility links that are not facilities; left off the booking`, { skipped });
+  }
+  if (requested === undefined || requested === null) {
+    if (keys.length === 0) {
+      logger.warn(`Activity ${activity} has no facility link; booking stored with no facilityKeys`);
+    }
+    if (keys.length <= 1) {
+      return keys;
+    }
+    throw refused("invalid", "facilityKeys is required: this activity covers more than one facility.");
+  }
+  if (!Array.isArray(requested) || requested.length === 0 || requested.some((key) => !keys.includes(key))) {
+    throw refused("invalid", "facilityKeys must list one or more of this activity's facilities.");
+  }
+  return [...new Set(requested)];
+}
+
 async function initBookingRequestItems(product, productDates, assetRef, props) {
   try {
     // === Destructure ===
@@ -1071,6 +1226,8 @@ async function initBookingRequestItems(product, productDates, assetRef, props) {
       userId,
       cognitoUsername,
     } = props;
+
+    const facilityKeys = await resolveBookingFacilityKeys(props);
 
     // === Generate Secure IDs ===
     const globalId = crypto.randomUUID();
@@ -1116,6 +1273,7 @@ async function initBookingRequestItems(product, productDates, assetRef, props) {
       sessionInitTime: queryTime,
       sessionExpiry: sessionExpiry,
       collectionId: collectionId,
+      facilityKeys: facilityKeys,
       activityType: activityType,
       activitySubType: activity?.activitySubType || product?.activitySubType,
       activityId: activityId,
@@ -1393,6 +1551,7 @@ async function validateBookingCreateProps(props) {
       throw refused('invalid', `Missing required property: ${prop}`);
     }
   }
+  validateBookingDates(props.startDate, props.endDate);
 }
 
 function formatBookingResponsePublic(bookingResponse) {
@@ -1460,11 +1619,11 @@ function formatBookingResponsePublic(bookingResponse) {
   }
 }
 
-async function completeBooking(bookingId, sessionId, props, { sub, username, paymentStarted = false } = {}) {
+async function completeBooking(bookingId, sessionId, props, { sub, username, paymentStarted = false, clientTransactionId } = {}) {
   try {
 
     // === get queryTime ===
-    const queryTime = new Date().getTime();
+    const queryTime = new Date().getTime();   
     if (props && typeof props === 'object') {
       props['queryTime'] = queryTime;
     }
@@ -1491,6 +1650,11 @@ async function completeBooking(bookingId, sessionId, props, { sub, username, pay
 
     validateBookingCompletion(booking, sessionId, props);
 
+    // === Validate waiver if required ===
+
+    const facilityRequiresWaiver = await anyFacilityRequiresWaiver(booking.facilityKeys);
+    const waiverData = validateWaiverIfRequired(facilityRequiresWaiver, props, queryTime);
+
     // For now, BookingDates do not have to be updated when finalizing the booking, but this may need to change in the future
 
     // === Update the Booking item with any necessary changes for finalization ===
@@ -1502,6 +1666,12 @@ async function completeBooking(bookingId, sessionId, props, { sub, username, pay
       // Remove pending state from GSI1
       isPending: { action: 'remove' },
     };
+
+    // Link a paid booking to its payment so the booking page and refunds can find it.
+    // Read from the options, never props: options are set by the server, props come from the request body.
+    if (typeof clientTransactionId === 'string') {
+      updatedBookingItem.clientTransactionId = clientTransactionId;
+    }
 
     // When the FE-driven complete handler invokes us with the authenticated
     // sub, rewrite the named-occupant identity fields from Cognito and accept
@@ -1570,19 +1740,26 @@ async function completeBooking(bookingId, sessionId, props, { sub, username, pay
       updatedBookingItem.equipmentInformation = sanitizeString(props?.equipmentInformation, 1000);
     }
 
+    // Add waiver data if the facility requires it
+    if (waiverData) {
+      updatedBookingItem.waiver = waiverData;
+    }
+
     // Format the update request for the Booking item
 
+    const bookingUpdatePayload = [
+      {
+        key: {
+          pk: booking.pk,
+          sk: booking.sk,
+        },
+        data: updatedBookingItem,
+      }
+    ];
+    
     let bookingUpdateRequest = await quickApiUpdateHandler(
       TRANSACTIONAL_DATA_TABLE_NAME,
-      [
-        {
-          key: {
-            pk: booking.pk,
-            sk: booking.sk,
-          },
-          data: updatedBookingItem,
-        }
-      ],
+      bookingUpdatePayload,
       BOOKING_UPDATE_CONFIG
     );
 
@@ -1675,8 +1852,11 @@ async function generateEmailParams(booking) {
     // gates the "View booking" and "Cancel booking" buttons on these being
     // truthy; we leave them null if PUBLIC_FRONTEND_DOMAIN isn't configured
     // so the buttons simply don't render rather than pointing to garbage.
+    // The setting names the day-use app (host/dayuse); backcountry bookings link to its sibling app.
     const publicDomain = process.env.PUBLIC_FRONTEND_DOMAIN
-      ? `https://${process.env.PUBLIC_FRONTEND_DOMAIN}`.replace(/^https:\/\/https:\/\//, "https://")
+      ? `https://${process.env.PUBLIC_FRONTEND_DOMAIN}`
+        .replace(/^https:\/\/https:\/\//, "https://")
+        .replace(/\/dayuse\/?$/, booking.activityType === "backcountryCamp" ? "/backcountry" : "/dayuse")
       : null;
     const accountBookingUrl = publicDomain
       ? `${publicDomain}/account/bookings/${booking.bookingId}`
@@ -3143,6 +3323,7 @@ module.exports = {
   flagRemovedBooking,
   formatBookingResponsePublic,
   generateEmailParams,
+  anyFacilityRequiresWaiver,
   getBookingsByActivityDetails,
   getBookingByBookingId,
   getBookingsByUserId,
@@ -3162,4 +3343,5 @@ module.exports = {
   validateBookingRequest,
   validateDateRange,
   validateCollectionAccess,
+  validateWaiverIfRequired,
 };

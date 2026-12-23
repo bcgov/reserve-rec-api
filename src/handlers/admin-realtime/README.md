@@ -13,6 +13,8 @@ Files:
 - `topics.js`: the topic registry (`TOPICS`, `canSubscribe`).
 - `publish.js`: `publish(topic, event)`, which sends one event to a topic's subscribers.
 - `publisher.js`: the stream consumer that turns table changes into events.
+- `access.js`: looks a connection's user up again and gives a fingerprint of their access.
+- `recheck.js`: runs every 5 minutes and closes connections whose access changed.
 
 ## Messages
 
@@ -40,6 +42,27 @@ Server to client, one per event:
 - `data` is optional. When present it holds only the fields the admin list shows.
 - Delivery is at least once. The client deduplicates on `(type, id, collectionId)`
   and ignores types it does not handle.
+
+## Topics
+
+- `customers`: new sign-ups (superadmins) and, behind the staff events flag,
+  customers new to a park (that park's staff). From the transactional table stream.
+- `waitingRoom`: superadmins only, like the waiting room admin routes. Sent by
+  the waiting room Lambdas through `notifyWaitingRoomChanged()`
+  (`src/handlers/waiting-room/utils/notify-admin.js`). Each event is
+  `type: "changed"`, `id` the queue or schedule id, `data: { offering }`.
+
+  | Publishes | Where |
+  | --- | --- |
+  | Mode 2 turned on or off, by hand or by schedule | `utils/mode2.js` |
+  | A release that admits someone or closes a queue | `release/handler.js` |
+  | A Mode 2 schedule created, edited or deleted | `admin/mode2-schedules.js` |
+  | A scheduled on that is skipped or fails | `admin/mode2-scheduler.js` |
+  | A facility queue closed, created or deleted | `admin/close-queue.js`, `create-queues.js`, `delete-queue.js` |
+
+  Joins send nothing: there are too many during a rush, and the waiting count
+  updates at the next release. A failed scheduled off sends nothing either; it
+  is retried every minute.
 
 ## Adding a topic
 
@@ -98,9 +121,27 @@ stack needs `dep(<yourStack>, adminRealtimeStack)` in `bin/app.js`, so the SSM
 parameters exist before its first deploy. It adds
 `execute-api:ManageConnections` on the stage, Query, BatchGetItem and
 DeleteItem on `AdminRealtimeTable`, and sets `ADMIN_REALTIME_TABLE_NAME` and
-`WEBSOCKET_MANAGEMENT_ENDPOINT`. Add the base and awsUtils layers yourself.
+`ADMIN_REALTIME_MANAGEMENT_ENDPOINT` (not `WEBSOCKET_MANAGEMENT_ENDPOINT`, which
+the waiting room Lambdas use for their own socket). Add the base and awsUtils layers yourself.
 Inside AdminRealtimeStack use the method `this.grantRealtimePublish(fn)`
 instead; that stack cannot read its own SSM parameters on first deploy.
+
+### Refetch an admin page when its data changes
+
+When a page already has loaders for its data, send no data in the event; tell
+the page to load again:
+
+1. Add a topic with `source: null` and an `audience` that matches the page's
+   REST routes.
+2. Where the data changes, call `publish('<topic>', { type: 'changed', id })`,
+   with only what the page needs to filter in `data`. Catch its errors so the
+   change itself never fails because the feed did; skip it when the feed's
+   environment variables are not set, so tests and environments without the
+   feed work. `notifyWaitingRoomChanged()` does both.
+3. Grant the function with `grantRealtimePublish(fn)` and add the stack `dep()`.
+4. In the admin page: `realtime.refetchOn('<topic>').subscribe(() => this.load())`.
+   It fires once per burst of events and again after a reconnect, to catch up
+   on events missed while the socket was down.
 
 ### From a new source table
 
@@ -152,6 +193,22 @@ through the existing publisher, not a new consumer.
   hand with update-item only; a full put-item drops the URL until the next
   stack change.
 
+## Access changes
+
+A user's access is looked up again on every subscribe and every 5 minutes by
+`recheck.js`, not trusted from `$connect`. `$connect` saves the user's Cognito
+`username` and an `accessKey` (role plus permissions). The `$connect` authorizer
+and every later lookup read the user record and the user's current Cognito
+groups (`AdminListGroupsForUser`), never the token's, which can be hours old.
+So a `role` change, a SuperAdmin group change, the `unauthorized` group or a
+deleted user all count, and a reconnect with the same token is not closed again.
+When a lookup gives a different `accessKey`, or none, the connection is closed
+and the client reconnects with its new role. A failed lookup leaves the
+connection open until the next try.
+Between rechecks, events still go by the permissions saved at `$connect`.
+Connections opened before this change have no `username` or `accessKey`, so
+the first recheck after deploy closes them once and the admin app reconnects.
+
 ## Staff events flag
 
 `REALTIME_STAFF_ADDED_ENABLED` (stack config `realtimeStaffAddedEnabled`,
@@ -164,7 +221,14 @@ do not read it.
 
 The admin app subscribes with `RealtimeService.topic$('<name>')`, which opens
 the socket while at least one topic has subscribers. Handle the new topic's
-types there and ignore the rest.
+types there and ignore the rest. A page that only reloads on change uses
+`RealtimeService.refetchOn('<name>')` instead.
+
+Deploy the API before an admin page that subscribes to a new topic. An API
+without the topic answers `subscribe` with `{"type":"error","code":"unknown_topic"}`
+(no topic named), so the client never sees `subscribed` and counts a failed
+connect. After 5 it stops realtime for that browser session, which also stops
+every other topic until the session refreshes.
 
 ## Testing
 

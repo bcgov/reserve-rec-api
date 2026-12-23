@@ -15,7 +15,6 @@ const { UsersConstruct } = require('../../src/handlers/users/constructs');
 const { ReportsConstruct } = require('../../src/handlers/reports/constructs');
 const { VerifyConstruct } = require('../../src/handlers/verify/constructs');
 const { AdminSearchLambda, PublicSearchLambda } = require('../../src/handlers/search/constructs');
-const { WorldlineNotificationConstruct } = require('../../src/handlers/worldlineNotification/constructs');
 const { WaitingRoomPublicConstruct } = require('../../src/handlers/waiting-room/constructs');
 const { AdminWaitingRoomConstruct } = require('../../src/handlers/waiting-room/admin/constructs');
 const { PingApiConstruct } = require('../../src/handlers/ping/constructs');
@@ -66,18 +65,21 @@ describe('handler routes and their authorizers', () => {
       'GET /waiting-room/queues/{queueId}/metrics': 'CUSTOM',
       'POST /waiting-room/mode2': 'CUSTOM',
       'POST /waiting-room/mode2/release': 'CUSTOM',
+      'GET /waiting-room/mode2/schedules': 'CUSTOM',
+      'POST /waiting-room/mode2/schedules': 'CUSTOM',
+      'PUT /waiting-room/mode2/schedules/{scheduleId}': 'CUSTOM',
+      'DELETE /waiting-room/mode2/schedules/{scheduleId}': 'CUSTOM',
       'GET /bcsc/jwks': 'NONE',
       'GET /bcsc/userinfo/{env}': 'NONE',
       'POST /bcsc/token/{env}': 'NONE',
     });
   });
 
-  it('public API: waiting-room writes need a token, reads and the payment webhook do not', () => {
+  it('public API: waiting-room writes need a token, while reads do not', () => {
     const { stack, props } = apiStack();
     new PublicFeatureFlagsConstruct(stack, 'FeatureFlags', props);
     new PublicConfigLambdas(stack, 'Config', props);
     new PublicSearchLambda(stack, 'Search', { ...props, opensearchDomainArn: 'arn:aws:es:ca-central-1:111111111111:domain/d' });
-    new WorldlineNotificationConstruct(stack, 'Worldline', { ...props, emailQueueUrl: 'https://sqs/q', emailQueueArn: 'arn:aws:sqs:ca-central-1:111111111111:q' });
     new WaitingRoomPublicConstruct(stack, 'WaitingRoom', props);
     new PingApiConstruct(stack, 'Ping', props);
 
@@ -85,7 +87,6 @@ describe('handler routes and their authorizers', () => {
       'GET /featureFlags': 'NONE',
       'GET /config': 'NONE',
       'POST /search': 'NONE',
-      'POST /worldline-notification': 'NONE',
       'POST /waiting-room/join': 'CUSTOM',
       'POST /waiting-room/claim': 'CUSTOM',
       'POST /waiting-room/heartbeat': 'CUSTOM',

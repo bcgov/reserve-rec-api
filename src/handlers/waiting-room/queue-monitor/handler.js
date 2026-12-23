@@ -4,7 +4,10 @@ const { logger } = require('/opt/base');
 const {
   scanQueuesByStatus,
   updateQueueMetaStatus,
+  getActiveMode2QueueId,
+  restoreActiveMode2QueueId,
 } = require('../utils/dynamodb');
+const { OFFERINGS, mode2QueuePrefix } = require('../utils/offerings');
 
 const STALE_RANDOMIZING_TIMEOUT_MINUTES = parseInt(process.env.STALE_RANDOMIZING_TIMEOUT_MINUTES || '5', 10);
 
@@ -27,6 +30,27 @@ async function invokeLambda(functionArn, payload) {
     InvocationType: 'Event', // async, fire-and-forget
     Payload: Buffer.from(JSON.stringify(payload)),
   }));
+}
+
+/**
+ * Points an offering's Mode 2 pointer at its releasing Mode 2 queue when no pointer exists,
+ * e.g. a queue activated before the pointer existed. Returns the queueId restored, or null.
+ */
+async function restoreMode2Pointer(releasingQueues, offering) {
+  const prefix = mode2QueuePrefix(offering);
+  const mode2QueueIds = releasingQueues.map(q => q.pk).filter(pk => pk.startsWith(prefix)).sort();
+  if (mode2QueueIds.length === 0) return null;
+  try {
+    if (await getActiveMode2QueueId(offering)) return null;
+    // Ids end in their creation date, so the last sorts newest.
+    const queueId = mode2QueueIds[mode2QueueIds.length - 1];
+    if (!(await restoreActiveMode2QueueId(queueId))) return null;
+    logger.warn(`Queue Monitor: ${offering} Mode 2 pointer was missing, restored to ${queueId}`);
+    return queueId;
+  } catch (err) {
+    logger.error(`Queue Monitor: failed to restore the ${offering} Mode 2 pointer:`, err.message);
+    return null;
+  }
 }
 
 /**
@@ -88,6 +112,11 @@ exports.handler = async (event, context) => {
     // 3. Invoke Release Lambda for each 'releasing' queue
     //    Skip Mode 2 queues in 'manual' releaseMode — admin triggers releases on demand
     const releasingQueues = await scanQueuesByStatus('releasing');
+    const mode2PointerRestored = [];
+    for (const offering of OFFERINGS) {
+      const restored = await restoreMode2Pointer(releasingQueues, offering);
+      if (restored) mode2PointerRestored.push(restored);
+    }
     for (const queue of releasingQueues) {
       if (queue.pk.startsWith('QUEUE#MODE2') && queue.releaseMode === 'manual') {
         logger.info(`Queue Monitor: skipping manual-mode Mode 2 queue ${queue.pk}`);
@@ -106,8 +135,8 @@ exports.handler = async (event, context) => {
       }
     }
 
-    logger.info('Queue Monitor complete:', { randomizedCount, staleResetCount, releaseInvokedCount });
-    return { randomizedCount, staleResetCount, releaseInvokedCount };
+    logger.info('Queue Monitor complete:', { randomizedCount, staleResetCount, releaseInvokedCount, mode2PointerRestored });
+    return { randomizedCount, staleResetCount, releaseInvokedCount, mode2PointerRestored };
 
   } catch (err) {
     logger.error('WaitingRoom QUEUE MONITOR error:', err);

@@ -1,11 +1,13 @@
 'use strict';
 
-const { logger } = require('/opt/base');
+const { logger, redactEvent } = require('/opt/base');
 const {
   getQueueEntry,
   setConnectionId,
   putConnectionRecord,
 } = require('../utils/dynamodb');
+const { createConnectionPoster } = require('../utils/push');
+const { parseTabId } = require('../utils/session');
 
 const ACTIVE_STATUSES = ['waiting', 'admitting', 'admitted'];
 
@@ -17,16 +19,17 @@ const ACTIVE_STATUSES = ['waiting', 'admitting', 'admitted'];
  *
  * Responsibilities:
  * 1. Verify user has an active entry in the queue
- * 2. If a different connectionId is already stored on the entry, disconnect it
- * 3. Store the new connectionId on the queue entry
+ * 2. If a different connectionId is already stored on the entry, tell it it was replaced, then disconnect it
+ * 3. Store the new connectionId and the client's tab id on the queue entry
  * 4. Write a connection record (CONN#<connectionId>) for disconnect lookup
  */
 exports.handler = async (event) => {
-  logger.debug('WebSocket $connect:', JSON.stringify(event));
+  logger.debug('WebSocket $connect:', JSON.stringify(redactEvent(event)));
 
   const connectionId = event.requestContext?.connectionId;
   const userId = event.requestContext?.authorizer?.userId;
   const queueId = event.requestContext?.authorizer?.queueId;
+  const tabId = parseTabId(event.queryStringParameters?.tab);
 
   if (!connectionId || !userId || !queueId) {
     logger.error('Connect: missing connectionId, userId, or queueId', { connectionId, userId, queueId });
@@ -49,6 +52,8 @@ exports.handler = async (event) => {
     if (entry.connectionId && entry.connectionId !== connectionId) {
       const endpoint = process.env.WEBSOCKET_MANAGEMENT_ENDPOINT;
       if (endpoint) {
+        // The replaced page stops reconnecting on this message; a failed post still closes it.
+        await createConnectionPoster()(entry.connectionId, { type: 'sessionReplaced' });
         try {
           const { ApiGatewayManagementApiClient, DeleteConnectionCommand } = require('@aws-sdk/client-apigatewaymanagementapi');
           const wsClient = new ApiGatewayManagementApiClient({ endpoint });
@@ -66,26 +71,7 @@ exports.handler = async (event) => {
     await putConnectionRecord(connectionId, queueId, userId);
 
     // Store new connectionId on the entry (clears disconnectedAt if present)
-    await setConnectionId(queueId, userId, connectionId);
-
-    // If user is already admitted, re-push the admitted notification so they
-    // can call /claim even if they missed the original push (e.g. reconnect after disconnect)
-    if (entry.status === 'admitted') {
-      const endpoint = process.env.WEBSOCKET_MANAGEMENT_ENDPOINT;
-      if (endpoint) {
-        try {
-          const { ApiGatewayManagementApiClient, PostToConnectionCommand } = require('@aws-sdk/client-apigatewaymanagementapi');
-          const wsClient = new ApiGatewayManagementApiClient({ endpoint });
-          await wsClient.send(new PostToConnectionCommand({
-            ConnectionId: connectionId,
-            Data: Buffer.from(JSON.stringify({ type: 'admitted' })),
-          }));
-          logger.info(`Re-pushed admitted notification to reconnected client ${connectionId}`);
-        } catch (err) {
-          logger.warn(`Could not re-push admitted notification to ${connectionId}:`, err.message);
-        }
-      }
-    }
+    await setConnectionId(queueId, userId, connectionId, tabId);
 
     logger.info(`WebSocket connected: ${connectionId} → ${userId} in ${queueId}`);
     return { statusCode: 200 };

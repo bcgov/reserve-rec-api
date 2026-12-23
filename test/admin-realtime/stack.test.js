@@ -1,7 +1,8 @@
 'use strict';
 
 const path = require('path');
-const { App, Stack } = require('aws-cdk-lib');
+const { App, Duration, Stack } = require('aws-cdk-lib');
+const dynamodb = require('aws-cdk-lib/aws-dynamodb');
 const { Template } = require('aws-cdk-lib/assertions');
 const lambda = require('aws-cdk-lib/aws-lambda');
 
@@ -23,7 +24,7 @@ jest.mock('aws-cdk-lib/aws-lambda-nodejs', () => {
   return { NodejsFunction };
 });
 
-const { createAdminRealtimeStack, grantRealtimePublish } = require('../../lib/admin-realtime-stack/admin-realtime-stack');
+const { addRealtimeStreamPublisher, createAdminRealtimeStack, grantRealtimePublish } = require('../../lib/admin-realtime-stack/admin-realtime-stack');
 
 const STREAM_ARN = 'arn:aws:dynamodb:ca-central-1:111111111111:table/TransTable/stream/2026-01-01T00:00:00.000';
 const TABLE_ARN = 'arn:aws:dynamodb:ca-central-1:111111111111:table/TransTable';
@@ -190,13 +191,14 @@ describe('AdminRealtimeStack', () => {
       'ping.js': 'ReserveRecApi-Local-AdminRealtimeStack-Ping',
       'default.js': 'ReserveRecApi-Local-AdminRealtimeStack-Default',
       'publisher.js': 'ReserveRecApi-Local-AdminRealtimeStack-Publisher',
+      'recheck.js': 'ReserveRecApi-Local-AdminRealtimeStack-Recheck',
     });
   });
 
   it('runs every handler on Node 20 with both layers and the contract env vars', () => {
     const [tableId] = only(template, 'AWS::DynamoDB::Table');
     expect(Object.values(files).sort()).toEqual([
-      'authorizer.js', 'connect.js', 'default.js', 'disconnect.js', 'ping.js', 'publisher.js', 'subscribe.js', 'unsubscribe.js',
+      'authorizer.js', 'connect.js', 'default.js', 'disconnect.js', 'ping.js', 'publisher.js', 'recheck.js', 'subscribe.js', 'unsubscribe.js',
     ]);
     for (const file of Object.values(files)) {
       const { props } = fnByFile(template, files, file);
@@ -211,7 +213,13 @@ describe('AdminRealtimeStack', () => {
       REALTIME_STAFF_ADDED_ENABLED: 'false',
     });
     expect(fnByFile(template, files, 'subscribe.js').props.Environment.Variables.REALTIME_STAFF_ADDED_ENABLED).toBe('false');
-    for (const file of ['connect.js', 'disconnect.js', 'subscribe.js', 'unsubscribe.js', 'ping.js', 'default.js']) {
+    for (const file of ['subscribe.js', 'recheck.js']) {
+      expect(fnByFile(template, files, file).props.Environment.Variables).toMatchObject({
+        REFERENCE_DATA_TABLE_NAME: 'RefTable',
+        ADMIN_USER_POOL_ID: 'ca-central-1_admin',
+      });
+    }
+    for (const file of ['connect.js', 'disconnect.js', 'subscribe.js', 'unsubscribe.js', 'ping.js', 'default.js', 'recheck.js']) {
       expect(fnByFile(template, files, file).props.Environment.Variables.ADMIN_REALTIME_TABLE_NAME).toEqual({ Ref: tableId });
     }
     const publisherEnv = fnByFile(template, files, 'publisher.js').props.Environment.Variables;
@@ -220,7 +228,7 @@ describe('AdminRealtimeStack', () => {
       TRANSACTIONAL_DATA_TABLE_NAME: 'TransTable',
       REALTIME_STAFF_ADDED_ENABLED: 'false',
     });
-    expect(JSON.stringify(publisherEnv.WEBSOCKET_MANAGEMENT_ENDPOINT)).toMatch(/https:\/\/.*\/ws/);
+    expect(JSON.stringify(publisherEnv.ADMIN_REALTIME_MANAGEMENT_ENDPOINT)).toMatch(/https:\/\/.*\/ws/);
   });
 
   it('throttles the stage, with a separate higher limit on $connect', () => {
@@ -247,10 +255,33 @@ describe('AdminRealtimeStack', () => {
     }
   });
 
-  it('lets the authorizer GetItem on the reference table and nothing else', () => {
-    expect(statementsFor('authorizer.js')).toEqual([
-      { Action: 'dynamodb:GetItem', Effect: 'Allow', Resource: REF_TABLE_ARN },
-    ]);
+  it('lets the authorizer GetItem on the reference table and read groups, and nothing else', () => {
+    const statements = statementsFor('authorizer.js');
+    expect(statements).toHaveLength(2);
+    expect(statements[0]).toEqual({ Action: 'dynamodb:GetItem', Effect: 'Allow', Resource: REF_TABLE_ARN });
+    expect(statements[1].Action).toBe('cognito-idp:AdminListGroupsForUser');
+    expect(JSON.stringify(statements[1].Resource)).toContain(':userpool/ca-central-1_admin');
+  });
+
+  it('lets subscribe and the recheck read users and their groups, and close connections', () => {
+    for (const file of ['subscribe.js', 'recheck.js']) {
+      const statements = statementsFor(file);
+      expect(statements).toContainEqual({ Action: 'dynamodb:GetItem', Effect: 'Allow', Resource: REF_TABLE_ARN });
+      const groups = statements.find((s) => s.Action === 'cognito-idp:AdminListGroupsForUser');
+      expect(JSON.stringify(groups.Resource)).toContain(':userpool/ca-central-1_admin');
+      expect(statements.some((s) => [].concat(s.Action).includes('execute-api:ManageConnections'))).toBe(true);
+    }
+    // Without the endpoint the SDK closes nothing on this API, so the socket stays open but silent
+    const endpoint = (file) => fnByFile(template, files, file).props.Environment.Variables.ADMIN_REALTIME_MANAGEMENT_ENDPOINT;
+    expect(endpoint('publisher.js')).toBeDefined();
+    expect(endpoint('subscribe.js')).toEqual(endpoint('publisher.js'));
+    expect(endpoint('recheck.js')).toEqual(endpoint('publisher.js'));
+  });
+
+  it('runs the recheck every 5 minutes', () => {
+    const [, rule] = only(template, 'AWS::Events::Rule');
+    expect(rule.Properties.ScheduleExpression).toBe('rate(5 minutes)');
+    expect(rule.Properties.Targets[0].Arn).toEqual({ 'Fn::GetAtt': [fnByFile(template, files, 'recheck.js').id, 'Arn'] });
   });
 
   it('grants each route handler only the table actions it uses', () => {
@@ -260,7 +291,8 @@ describe('AdminRealtimeStack', () => {
       .flatMap((s) => [].concat(s.Action)).sort();
     expect(tableActions('connect.js')).toEqual(['dynamodb:PutItem']);
     expect(tableActions('disconnect.js')).toEqual(['dynamodb:DeleteItem']);
-    expect(tableActions('subscribe.js')).toEqual(['dynamodb:GetItem', 'dynamodb:PutItem']);
+    expect(tableActions('subscribe.js')).toEqual(['dynamodb:DeleteItem', 'dynamodb:GetItem', 'dynamodb:PutItem']);
+    expect(tableActions('recheck.js')).toEqual(['dynamodb:DeleteItem', 'dynamodb:Scan']);
     expect(tableActions('unsubscribe.js')).toEqual(['dynamodb:DeleteItem']);
     expect(statementsFor('ping.js')).toEqual([]);
     expect(statementsFor('default.js')).toEqual([]);
@@ -312,7 +344,7 @@ describe('AdminRealtimeStack', () => {
     const env = fnByFile(template, files, 'publisher.js').props.Environment.Variables;
     expect(JSON.parse(env.REALTIME_SOURCES)).toEqual({ TransTable: 'transactional' });
     const { TOPICS } = require('../../src/handlers/admin-realtime/topics');
-    expect(Object.values(TOPICS).map((t) => t.source)).toEqual(['transactional']);
+    expect(Object.values(TOPICS).map((t) => t.source)).toEqual(['transactional', 'waitingRoom']);
   });
 
   it('resolves a token table name inside REALTIME_SOURCES', async () => {
@@ -412,9 +444,9 @@ describe('AdminRealtimeStack', () => {
       },
     ]);
     const env = resources[dummyId].Properties.Environment.Variables;
-    expect(Object.keys(env).sort()).toEqual(['ADMIN_REALTIME_TABLE_NAME', 'WEBSOCKET_MANAGEMENT_ENDPOINT']);
+    expect(Object.keys(env).sort()).toEqual(['ADMIN_REALTIME_MANAGEMENT_ENDPOINT', 'ADMIN_REALTIME_TABLE_NAME']);
     expect(env.ADMIN_REALTIME_TABLE_NAME).toEqual({ Ref: tableId });
-    expect(JSON.stringify(env.WEBSOCKET_MANAGEMENT_ENDPOINT)).toMatch(/https:\/\/.*\/ws/);
+    expect(JSON.stringify(env.ADMIN_REALTIME_MANAGEMENT_ENDPOINT)).toMatch(/https:\/\/.*\/ws/);
     expect(stage.Properties.StageName).toBe('ws');
   });
 
@@ -450,8 +482,46 @@ describe('AdminRealtimeStack', () => {
     ]);
     expect(t.toJSON().Resources[dummyId].Properties.Environment.Variables).toEqual({
       ADMIN_REALTIME_TABLE_NAME: ssmParam('adminRealtimeTableName'),
-      WEBSOCKET_MANAGEMENT_ENDPOINT: ssmParam('wsManagementEndpoint'),
+      ADMIN_REALTIME_MANAGEMENT_ENDPOINT: ssmParam('wsManagementEndpoint'),
     });
+  });
+
+  it('addRealtimeStreamPublisher feeds the waiting room topic from queue META changes in another stack', () => {
+    const scope = fakeScope();
+    const consumer = Object.assign(new Stack(scope.app, 'Consumer', { env: { account: '000000000000', region: 'ca-central-1' } }), { appScope: scope });
+    const table = new dynamodb.Table(consumer, 'WaitingRoom', {
+      partitionKey: { name: 'pk', type: dynamodb.AttributeType.STRING },
+      sortKey: { name: 'sk', type: dynamodb.AttributeType.STRING },
+      stream: dynamodb.StreamViewType.NEW_AND_OLD_IMAGES,
+    });
+    const dummy = dummyFn(consumer);
+    addRealtimeStreamPublisher(dummy, table, 'waitingRoom', { batchSize: 100, maxBatchingWindow: Duration.seconds(1), retryAttempts: 3 });
+    const t = Template.fromStack(consumer);
+    const tableId = consumer.getLogicalId(table.node.defaultChild);
+    const [, mapping] = only(t, 'AWS::Lambda::EventSourceMapping');
+    expect(mapping.Properties).toMatchObject({
+      EventSourceArn: { 'Fn::GetAtt': [tableId, 'StreamArn'] },
+      BatchSize: 100,
+      MaximumBatchingWindowInSeconds: 1,
+      MaximumRetryAttempts: 3,
+      BisectBatchOnFunctionError: true,
+      FunctionResponseTypes: ['ReportBatchItemFailures'],
+      StartingPosition: 'LATEST',
+    });
+    expect(mapping.Properties.FilterCriteria.Filters.map((f) => JSON.parse(f.Pattern))).toEqual([
+      { eventName: ['INSERT', 'MODIFY'], dynamodb: { Keys: { pk: { S: [{ prefix: 'QUEUE#' }] }, sk: { S: ['META'] } } } },
+    ]);
+    const env = t.toJSON().Resources[consumer.getLogicalId(dummy.node.defaultChild)].Properties.Environment.Variables;
+    expect(env.REALTIME_SOURCES['Fn::Join'][1]).toContainEqual({ Ref: tableId });
+    expect(JSON.stringify(env.REALTIME_SOURCES)).toContain('waitingRoom');
+    expect(Object.keys(env)).toEqual(expect.arrayContaining(['ADMIN_REALTIME_TABLE_NAME', 'ADMIN_REALTIME_MANAGEMENT_ENDPOINT']));
+  });
+
+  it('addRealtimeStreamPublisher refuses a source this stack consumes itself', () => {
+    const scope = fakeScope();
+    const consumer = Object.assign(new Stack(scope.app, 'Consumer', { env: { account: '000000000000', region: 'ca-central-1' } }), { appScope: scope });
+    const table = dynamodb.Table.fromTableAttributes(consumer, 'Trans', { tableArn: TABLE_ARN, tableStreamArn: STREAM_ARN });
+    expect(() => addRealtimeStreamPublisher(dummyFn(consumer), table, 'transactional', {})).toThrow(/transactional/);
   });
 
   it('keeps the imported-table guard fatal through the stack wrapper', async () => {

@@ -1,5 +1,7 @@
 const { LambdaConstruct } = require('../../../lib/helpers/base-lambda');
 const apigw = require('aws-cdk-lib/aws-apigateway');
+const iam = require('aws-cdk-lib/aws-iam');
+const { Stack } = require('aws-cdk-lib');
 
 const defaults = {
   resources: {
@@ -96,6 +98,15 @@ class AdminFeatureFlagsConstruct extends LambdaConstruct {
     this.grantBasicRefDataTableRead(this.featureFlagsGetPublicFunction);
     this.grantBasicRefDataTableReadWrite(this.featureFlagsPutFunction);
     this.grantAuditTableWrite(this.featureFlagsPutFunction);
+
+    // PUT looks up the caller's email for "Last updated by"
+    const adminUserPoolId = props?.environment?.ADMIN_USER_POOL_ID;
+    if (adminUserPoolId) {
+      this.featureFlagsPutFunction.addToRolePolicy(new iam.PolicyStatement({
+        actions: ['cognito-idp:AdminGetUser'],
+        resources: [Stack.of(this).formatArn({ service: 'cognito-idp', resource: 'userpool', resourceName: adminUserPoolId })],
+      }));
+    }
   }
 }
 

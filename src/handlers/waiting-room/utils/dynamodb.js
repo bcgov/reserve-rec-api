@@ -12,6 +12,7 @@ const {
   ConditionalCheckFailedException,
 } = require('@aws-sdk/client-dynamodb');
 const { marshall, unmarshall } = require('@aws-sdk/util-dynamodb');
+const { DAYUSE, OFFERING_IDS, queueOffering } = require('./offerings');
 
 const TABLE_NAME = process.env.WAITING_ROOM_TABLE_NAME;
 const REGION = process.env.AWS_REGION || 'ca-central-1';
@@ -208,6 +209,204 @@ async function decrementAdmittedCount(queueId, count) {
   }
 }
 
+// ─── Active Mode 2 pointer ─────────────────────────────────────────────────────
+// One item per offering naming its active Mode 2 queue, so readers never rebuild its id from the clock.
+
+const mode2PointerKey = offering => ({ pk: 'MODE2', sk: OFFERING_IDS[offering].mode2PointerSk });
+
+/**
+ * Returns the offering's active Mode 2 queueId, or null when its Mode 2 is off.
+ */
+async function getActiveMode2QueueId(offering = DAYUSE) {
+  const result = await getClient().send(new GetItemCommand({
+    TableName: TABLE_NAME,
+    Key: marshall(mode2PointerKey(offering)),
+  }));
+  return result.Item ? unmarshall(result.Item).queueId : null;
+}
+
+/** Points the queue's own offering at it. */
+async function setActiveMode2QueueId(queueId) {
+  await getClient().send(new PutItemCommand({
+    TableName: TABLE_NAME,
+    Item: marshall({ ...mode2PointerKey(queueOffering(queueId)), queueId, updatedAt: Math.floor(Date.now() / 1000) }),
+  }));
+}
+
+async function clearActiveMode2QueueId(offering = DAYUSE) {
+  await getClient().send(new DeleteItemCommand({
+    TableName: TABLE_NAME,
+    Key: marshall(mode2PointerKey(offering)),
+  }));
+}
+
+/**
+ * Writes the pointer only when none exists. Returns false if one already does.
+ */
+async function restoreActiveMode2QueueId(queueId) {
+  try {
+    await getClient().send(new PutItemCommand({
+      TableName: TABLE_NAME,
+      Item: marshall({ ...mode2PointerKey(queueOffering(queueId)), queueId, updatedAt: Math.floor(Date.now() / 1000) }),
+      ConditionExpression: 'attribute_not_exists(pk)',
+    }));
+    return true;
+  } catch (err) {
+    if (err.name === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
+}
+
+const ACTIVE_MODE2_CACHE_MS = 5000;
+const activeMode2Cache = new Map();
+
+/** The offering's active Mode 2 queue META, or null when its Mode 2 is off or its queue is closed.
+ *  Every booking reads this, so answers are cached per container for 5 s; a failed read is not cached. */
+async function getActiveMode2Meta(offering = DAYUSE) {
+  const now = Date.now();
+  const cached = activeMode2Cache.get(offering);
+  if (cached && cached.expires > now) return cached.meta;
+  const queueId = await getActiveMode2QueueId(offering);
+  const meta = queueId ? await getQueueMeta(queueId) : null;
+  const active = meta && meta.queueStatus !== 'closed' ? meta : null;
+  activeMode2Cache.set(offering, { meta: active, expires: now + ACTIVE_MODE2_CACHE_MS });
+  return active;
+}
+
+function clearActiveMode2Cache() {
+  activeMode2Cache.clear();
+}
+
+/**
+ * Claims a Mode 2 release by moving lastReleasedAt from the value the caller read
+ * to now. Returns false when another release moved it first.
+ */
+async function claimMode2Release(queueId, readLastReleasedAt, now) {
+  try {
+    await getClient().send(new UpdateItemCommand({
+      TableName: TABLE_NAME,
+      Key: marshall({ pk: queueId, sk: buildMetaSk() }),
+      UpdateExpression: 'SET lastReleasedAt = :now, updatedAt = :now',
+      ConditionExpression: readLastReleasedAt
+        ? 'lastReleasedAt = :read'
+        : 'attribute_not_exists(lastReleasedAt) OR lastReleasedAt = :read',
+      ExpressionAttributeValues: marshall({ ':now': now, ':read': readLastReleasedAt || 0 }),
+    }));
+    return true;
+  } catch (err) {
+    if (err.name === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
+}
+
+// ─── Mode 2 schedules (pk=MODE2SCHEDULE) and runs (pk=mode2RunPk, sk=<local date>): no sk=META or ENTRY#, so scans skip them ───
+// A schedule without `offering` is day use's.
+
+const MODE2_SCHEDULE_PK = 'MODE2SCHEDULE';
+const mode2RunPk = offering => OFFERING_IDS[offering].mode2RunPk;
+const MODE2_RUN_TTL_SECONDS = 30 * 24 * 60 * 60;
+
+async function queryAll(params) {
+  const items = [];
+  let lastKey;
+  do {
+    if (lastKey) params.ExclusiveStartKey = lastKey;
+    const result = await getClient().send(new QueryCommand(params));
+    if (result.Items) items.push(...result.Items.map(i => unmarshall(i)));
+    lastKey = result.LastEvaluatedKey;
+  } while (lastKey);
+  return items;
+}
+
+const stripKeys = ({ pk, sk, ...rest }) => rest;
+
+async function listMode2Schedules(offering = DAYUSE) {
+  const items = await queryAll({
+    TableName: TABLE_NAME,
+    KeyConditionExpression: 'pk = :pk',
+    ExpressionAttributeValues: marshall({ ':pk': MODE2_SCHEDULE_PK }),
+  });
+  return items.filter(s => (s.offering ?? DAYUSE) === offering).map(stripKeys);
+}
+
+async function getMode2Schedule(scheduleId) {
+  const result = await getClient().send(new GetItemCommand({
+    TableName: TABLE_NAME,
+    Key: marshall({ pk: MODE2_SCHEDULE_PK, sk: scheduleId }),
+  }));
+  return result.Item ? stripKeys(unmarshall(result.Item)) : null;
+}
+
+/** Writes a schedule only if the stored one still has `expectedUpdatedAt`, or, without it, if none exists.
+ *  Returns false when that condition fails. */
+async function putMode2Schedule(schedule, expectedUpdatedAt = null) {
+  try {
+    await getClient().send(new PutItemCommand({
+      TableName: TABLE_NAME,
+      Item: marshall({ pk: MODE2_SCHEDULE_PK, sk: schedule.scheduleId, ...schedule }, { removeUndefinedValues: true }),
+      ConditionExpression: expectedUpdatedAt ? 'updatedAt = :expected' : 'attribute_not_exists(pk)',
+      ...(expectedUpdatedAt && { ExpressionAttributeValues: marshall({ ':expected': expectedUpdatedAt }) }),
+    }));
+    return true;
+  } catch (err) {
+    if (err.name === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
+}
+
+/** Returns false when no such schedule exists. */
+/** Deletes a schedule; returns the deleted schedule, or null when there was none. */
+async function deleteMode2Schedule(scheduleId) {
+  try {
+    const result = await getClient().send(new DeleteItemCommand({
+      TableName: TABLE_NAME,
+      Key: marshall({ pk: MODE2_SCHEDULE_PK, sk: scheduleId }),
+      ConditionExpression: 'attribute_exists(pk)',
+      ReturnValues: 'ALL_OLD',
+    }));
+    return stripKeys(unmarshall(result.Attributes));
+  } catch (err) {
+    if (err.name === 'ConditionalCheckFailedException') return null;
+    throw err;
+  }
+}
+
+async function getMode2Run(date, offering = DAYUSE) {
+  const result = await getClient().send(new GetItemCommand({
+    TableName: TABLE_NAME,
+    Key: marshall({ pk: mode2RunPk(offering), sk: date }),
+  }));
+  return result.Item ? stripKeys(unmarshall(result.Item)) : null;
+}
+
+/** Runs on or after `fromDate`, newest first. */
+async function listMode2Runs(fromDate, offering = DAYUSE) {
+  const items = await queryAll({
+    TableName: TABLE_NAME,
+    KeyConditionExpression: 'pk = :pk AND sk >= :from',
+    ExpressionAttributeValues: marshall({ ':pk': mode2RunPk(offering), ':from': fromDate }),
+    ScanIndexForward: false,
+  });
+  return items.map(stripKeys);
+}
+
+/** Records a date's `on` or `off` outcome ({ result, message, at }), keeping the other one. */
+async function recordMode2Run(date, step, outcome, { scheduleId, queueId }, offering = DAYUSE) {
+  await getClient().send(new UpdateItemCommand({
+    TableName: TABLE_NAME,
+    Key: marshall({ pk: mode2RunPk(offering), sk: date }),
+    UpdateExpression: `SET #step = :outcome, #date = :date, scheduleId = :scheduleId, #ttl = :ttl${queueId ? ', queueId = :queueId' : ''}`,
+    ExpressionAttributeNames: { '#step': step, '#date': 'date', '#ttl': 'ttl' },
+    ExpressionAttributeValues: marshall({
+      ':outcome': outcome,
+      ':date': date,
+      ':scheduleId': scheduleId,
+      ':ttl': Math.floor(Date.now() / 1000) + MODE2_RUN_TTL_SECONDS,
+      ...(queueId && { ':queueId': queueId }),
+    }),
+  }));
+}
+
 // ─── Queue Entry operations ───────────────────────────────────────────────────
 
 /**
@@ -281,6 +480,27 @@ async function updateQueueEntryStatus(queueId, userId, newStatus, expectedStatus
 }
 
 /**
+ * Sets randomOrder on a waiting entry that has none. Returns false if the entry
+ * left 'waiting' or another release already ordered it.
+ */
+async function setEntryRandomOrder(queueId, userId, randomOrder) {
+  try {
+    await getClient().send(new UpdateItemCommand({
+      TableName: TABLE_NAME,
+      Key: marshall({ pk: queueId, sk: buildEntrySk(userId) }),
+      UpdateExpression: 'SET randomOrder = :order, updatedAt = :now',
+      ConditionExpression: '#status = :waiting AND attribute_not_exists(randomOrder)',
+      ExpressionAttributeNames: { '#status': 'status' },
+      ExpressionAttributeValues: marshall({ ':order': randomOrder, ':now': Math.floor(Date.now() / 1000), ':waiting': 'waiting' }),
+    }));
+    return true;
+  } catch (err) {
+    if (err.name === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
+}
+
+/**
  * Sets an entry to 'abandoned' status (used when user joins a new queue).
  */
 async function abandonQueueEntry(queueId, userId) {
@@ -290,27 +510,66 @@ async function abandonQueueEntry(queueId, userId) {
 }
 
 /**
- * Sets disconnectedAt on a Queue Entry (called by WebSocket disconnect handler).
+ * Sets disconnectedAt only while the entry still holds this connection, so a late $disconnect
+ * from a replaced socket cannot mark a connected user as gone. Returns false when it did nothing.
  */
-async function setDisconnectedAt(queueId, userId) {
+async function setDisconnectedAt(queueId, userId, connectionId) {
+  try {
+    await getClient().send(new UpdateItemCommand({
+      TableName: TABLE_NAME,
+      Key: marshall({ pk: queueId, sk: buildEntrySk(userId) }),
+      UpdateExpression: 'SET disconnectedAt = :now',
+      ConditionExpression: 'connectionId = :cid',
+      ExpressionAttributeValues: marshall({ ':now': Math.floor(Date.now() / 1000), ':cid': connectionId }),
+    }));
+    return true;
+  } catch (err) {
+    if (err.name === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
+}
+
+/**
+ * Sets a connectionId and the tab that opened it on a Queue Entry (called by WebSocket
+ * connect handler). A null tabId removes any stored one.
+ */
+async function setConnectionId(queueId, userId, connectionId, tabId = null) {
+  const values = { ':cid': connectionId };
+  if (tabId) values[':tab'] = tabId;
   await getClient().send(new UpdateItemCommand({
     TableName: TABLE_NAME,
     Key: marshall({ pk: queueId, sk: buildEntrySk(userId) }),
-    UpdateExpression: 'SET disconnectedAt = :now',
-    ExpressionAttributeValues: marshall({ ':now': Math.floor(Date.now() / 1000) }),
+    UpdateExpression: tabId
+      ? 'SET connectionId = :cid, tabId = :tab REMOVE disconnectedAt'
+      : 'SET connectionId = :cid REMOVE disconnectedAt, tabId',
+    ExpressionAttributeValues: marshall(values),
   }));
 }
 
 /**
- * Sets a connectionId on a Queue Entry (called by WebSocket connect handler).
+ * Stores a claim's admission id while the entry is still admitting or admitted.
+ * Returns false when the entry has left those statuses.
  */
-async function setConnectionId(queueId, userId, connectionId) {
-  await getClient().send(new UpdateItemCommand({
-    TableName: TABLE_NAME,
-    Key: marshall({ pk: queueId, sk: buildEntrySk(userId) }),
-    UpdateExpression: 'SET connectionId = :cid REMOVE disconnectedAt',
-    ExpressionAttributeValues: marshall({ ':cid': connectionId }),
-  }));
+async function setAdmissionId(queueId, userId, admissionId) {
+  try {
+    await getClient().send(new UpdateItemCommand({
+      TableName: TABLE_NAME,
+      Key: marshall({ pk: queueId, sk: buildEntrySk(userId) }),
+      UpdateExpression: 'SET admissionId = :aid, updatedAt = :now',
+      ConditionExpression: '#status IN (:admitted, :admitting)',
+      ExpressionAttributeNames: { '#status': 'status' },
+      ExpressionAttributeValues: marshall({
+        ':aid': admissionId,
+        ':now': Math.floor(Date.now() / 1000),
+        ':admitted': 'admitted',
+        ':admitting': 'admitting',
+      }),
+    }));
+    return true;
+  } catch (err) {
+    if (err.name === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
 }
 
 /**
@@ -519,8 +778,7 @@ async function scanExpiredEntries(status, expiredAttr = null, expiryThreshold = 
   return items;
 }
 
-// ─── Connection record operations ─────────────────────────────────────────────
-// Stored as pk=CONN#{connectionId}, sk=META
+// ─── Connection records (pk=CONN#{connectionId}, sk=META) ─────────────────────
 // Used to look up (queueId, userId) in the $disconnect handler.
 
 /**
@@ -673,13 +931,31 @@ module.exports = {
   decrementAdmittedCount,
   incrementAbandonedCount,
   deleteQueueMeta,
+  // Active Mode 2 pointer
+  getActiveMode2QueueId,
+  setActiveMode2QueueId,
+  clearActiveMode2QueueId,
+  restoreActiveMode2QueueId,
+  getActiveMode2Meta,
+  clearActiveMode2Cache,
+  claimMode2Release,
+  // Mode 2 schedules and runs
+  listMode2Schedules,
+  getMode2Schedule,
+  putMode2Schedule,
+  deleteMode2Schedule,
+  getMode2Run,
+  listMode2Runs,
+  recordMode2Run,
   // Queue Entry
   getQueueEntry,
   putQueueEntry,
   updateQueueEntryStatus,
+  setEntryRandomOrder,
   abandonQueueEntry,
   setDisconnectedAt,
   setConnectionId,
+  setAdmissionId,
   setEntryAdmitting,
   setEntryAdmitted,
   // Queries

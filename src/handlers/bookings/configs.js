@@ -30,7 +30,41 @@ const BOOKING_PUT_CONFIG = {
 
 const BOOKINGDATES_PUT_CONFIG = {...BOOKING_PUT_CONFIG}; // For now, BookingDate items have the same config as Booking items, but we can customize this in the future if needed
 
-const BOOKING_UPDATE_CONFIG = {...BOOKING_PUT_CONFIG}; // For now, use the same config for updates, but in the future we may want to allow different fields or rules for updates vs creates, in which case we can create a separate config object for updates
+const BOOKING_UPDATE_CONFIG = {
+  ...BOOKING_PUT_CONFIG,
+  fields: {
+    ...BOOKING_PUT_CONFIG.fields,
+    waiver: {
+      rulesFn: ({ value, action }) => {
+        rf.expectType(value, ['object']);
+        rf.expectAction(action, ['set']);
+      },
+      fields: {
+        waiverAccepted: {
+          isMandatory: true,
+          rulesFn: ({ value, action }) => {
+            rf.expectType(value, ['boolean']);
+            rf.expectAction(action, ['set']);
+          }
+        },
+        waiverVersion: {
+          isMandatory: true,
+          rulesFn: ({ value, action }) => {
+            rf.expectType(value, ['string']);
+            rf.expectAction(action, ['set']);
+          }
+        },
+        acceptedAt: {
+          isMandatory: true,
+          rulesFn: ({ value, action }) => {
+            rf.expectType(value, ['string']);
+            rf.expectAction(action, ['set']);
+          }
+        }
+      }
+    }
+  }
+}; // For now, use the same config for updates, but in the future we may want to allow different fields or rules for updates vs creates, in which case we can create a separate config object for updates
 
 // Uniqueness marker enforcing one active hold per user/product/date. Written
 // into the create-booking transaction; allowOverwrite:false gives it the
@@ -351,6 +385,35 @@ const BOOKING_PUT_CONFIG_TEMP = {
       rulesFn: ({ value, action }) => {
         rf.expectType(value, ['string']);
         rf.expectAction(action, ['set']);
+      }
+    },
+    waiver: {
+      rulesFn: ({ value, action }) => {
+        rf.expectType(value, ['object']);
+        rf.expectAction(action, ['set']);
+      },
+      fields: {
+        waiverAccepted: {
+          isMandatory: true,
+          rulesFn: ({ value, action }) => {
+            rf.expectType(value, ['boolean']);
+            rf.expectAction(action, ['set']);
+          }
+        },
+        waiverVersion: {
+          isMandatory: true,
+          rulesFn: ({ value, action }) => {
+            rf.expectType(value, ['string']);
+            rf.expectAction(action, ['set']);
+          }
+        },
+        acceptedAt: {
+          isMandatory: true,
+          rulesFn: ({ value, action }) => {
+            rf.expectType(value, ['string']);
+            rf.expectAction(action, ['set']);
+          }
+        }
       }
     },
     feeInformation: {

@@ -1,21 +1,23 @@
-const { requestIdentity, Exception, logger, sendResponse, checkAuthContext, writeAuditLog, getNowISO } = require('/opt/base');
+const { requestIdentity, Exception, logger, sendResponse, checkAuthContext, adminContext, requireRole, writeAuditLog, getNowISO } = require('/opt/base');
 const { getOne, marshall, batchWriteData, REFERENCE_DATA_TABLE_NAME, AUDIT_TABLE_NAME, PutItemCommand } = require('/opt/dynamodb');
+const { adminGetUser } = require('/opt/cognito');
 const { DynamoDBClient } = require('@aws-sdk/client-dynamodb');
 
 const dynamoClient = new DynamoDBClient({ region: process.env.AWS_REGION || 'ca-central-1' });
 
 exports.handler = async (event, context) => {
   logger.info('Update Feature Flags', requestIdentity(event));
-  
+
   // Handle CORS preflight
   if (event?.httpMethod === 'OPTIONS') {
     return sendResponse(200, null, 'Success', null, context);
   }
 
   try {
-    // Enforce superadmin authorization
+    // HQ Admin carries the superadmin permission value, so this admits HQ Admin and Superadmin
     const authContext = checkAuthContext(event, 'superadmin');
-    
+    const { role } = adminContext(event);
+
     const body = JSON.parse(event?.body);
     if (!body || !body.flags) {
       throw new Exception('Request body with flags is required', { code: 400 });
@@ -28,32 +30,49 @@ exports.handler = async (event, context) => {
       }
     }
 
-    // Get current flags for audit log
     const currentConfig = await getOne('config', 'featureFlags', REFERENCE_DATA_TABLE_NAME);
     const previousFlags = currentConfig?.flags || {};
 
+    if (role && body.flags.enablePayments !== (previousFlags.enablePayments ?? true)) {
+      requireRole(event, 'superadmin');
+    }
+
+    const username = event?.requestContext?.authorizer?.username || null;
+    const updatedByName = await displayName(username) || authContext.sub || 'unknown';
+
     // Build updated record
     const timestamp = getNowISO();
+    const readVersion = currentConfig?.version;
     const updatedConfig = {
       pk: 'config',
       sk: 'featureFlags',
       flags: body.flags,
       metadata: {
         lastUpdated: timestamp,
-        updatedBy: authContext.userId || 'unknown',
-        updatedByUsername: authContext.username || 'unknown'
+        updatedBy: authContext.sub || 'unknown',
+        updatedByUsername: updatedByName
       },
-      version: (currentConfig?.version || 0) + 1
+      version: (readVersion || 0) + 1
     };
 
-    // Save to DynamoDB - use PutItemCommand directly without condition expression to allow updates
+    // The role check above was made against the flags read here, so the write must not land
+    // on top of a newer version.
     const putCommand = new PutItemCommand({
       TableName: REFERENCE_DATA_TABLE_NAME,
-      Item: marshall(updatedConfig, { removeUndefinedValues: true })
+      Item: marshall(updatedConfig, { removeUndefinedValues: true }),
+      ...(readVersion === undefined
+        ? { ConditionExpression: 'attribute_not_exists(version)' }
+        : { ConditionExpression: 'version = :read', ExpressionAttributeValues: marshall({ ':read': readVersion }) })
     });
-    await dynamoClient.send(putCommand);
+    try {
+      await dynamoClient.send(putCommand);
+    } catch (error) {
+      if (error?.name === 'ConditionalCheckFailedException') {
+        throw new Exception('Feature flags were changed by someone else. Reload and try again.', { code: 409 });
+      }
+      throw error;
+    }
 
-    // Write audit log
     await writeAuditLog(
       authContext.sub,
       'featureFlags',
@@ -61,6 +80,8 @@ exports.handler = async (event, context) => {
       {
         previousFlags,
         newFlags: body.flags,
+        userId: authContext.sub,
+        role: role || 'none',
         changedBy: authContext.username || authContext.sub,
         timestamp
       },
@@ -69,7 +90,7 @@ exports.handler = async (event, context) => {
       AUDIT_TABLE_NAME
     );
 
-    logger.info('Feature flags updated successfully', { updatedBy: authContext.sub, newFlags: body.flags });
+    logger.info('Feature flags updated successfully', { updatedBy: authContext.sub, role, newFlags: body.flags });
 
     return sendResponse(200, {
       flags: updatedConfig.flags,
@@ -88,3 +109,18 @@ exports.handler = async (event, context) => {
     );
   }
 };
+
+// The access token only carries the Cognito username (a federated ID for IDIR users), so look up
+// the email for the "Last updated by" line. A failed lookup must not block the save.
+async function displayName(username) {
+  if (!username) return null;
+  const userPoolId = process.env.ADMIN_USER_POOL_ID;
+  if (!userPoolId) return username;
+  try {
+    const user = await adminGetUser(userPoolId, username);
+    return user?.UserAttributes?.find((attr) => attr.Name === 'email')?.Value || username;
+  } catch (error) {
+    logger.warn('Could not look up the admin user for feature flags', error?.message || error);
+    return username;
+  }
+}

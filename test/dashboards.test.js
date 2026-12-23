@@ -4,6 +4,7 @@ const { App, Stack } = require('aws-cdk-lib');
 const { Template } = require('aws-cdk-lib/assertions');
 const lambda = require('aws-cdk-lib/aws-lambda');
 const logs = require('aws-cdk-lib/aws-logs');
+const sns = require('aws-cdk-lib/aws-sns');
 const { addOverviewDashboard, addBookingsDashboard, addAccountsDashboard } = require('../lib/helpers/dashboards');
 const { EVENT_GROUPS, addEventMetrics, renameLegacyEvents } = require('../lib/helpers/event-metrics');
 const { renderTokens } = require('./helpers/cfnTokens');
@@ -199,5 +200,16 @@ describe('addEventMetrics', () => {
     const [admin, deleted] = alarms(template);
     expect(admin.AlarmDescription).toMatch(/^admin_attributes_updated logged 1 or more times in 5 minutes\. .*bulk scripts.*principalArn/);
     expect(deleted.AlarmDescription).toBe('attributes_deleted logged 2 or more times in 5 minutes');
+  });
+
+  it('emails the alert topic from the payment failure alarms only', () => {
+    const template = synth((stack) => {
+      const alarmTopic = sns.Topic.fromTopicArn(stack, 'Alerts', 'arn:aws:sns:ca-central-1:111111111111:ops-alerts');
+      addEventMetrics(eventFunction(stack), NAMESPACE, ['payment_unconfirmed', 'payment_voided'], { payment_voided: 1 }, { alarmTopic });
+    });
+    expect(alarms(template).map((a) => [a.AlarmName, a.AlarmActions])).toEqual([
+      ['ReserveRecApi-test-payment_unconfirmed', ['arn:aws:sns:ca-central-1:111111111111:ops-alerts']],
+      ['ReserveRecApi-test-payment_voided', undefined],
+    ]);
   });
 });

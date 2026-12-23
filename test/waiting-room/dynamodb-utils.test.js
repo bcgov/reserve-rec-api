@@ -29,6 +29,158 @@ describe('key helpers', () => {
   });
 });
 
+describe('active Mode 2 pointer', () => {
+  const pointerKey = { pk: 'MODE2', sk: 'ACTIVE' };
+
+  it('set, get and clear all address the one pointer item', async () => {
+    await db.setActiveMode2QueueId('QUEUE#MODE2#global#1#2026-07-01');
+    expect(sent(0).constructor.name).toBe('PutItemCommand');
+    expect(unmarshall(sent(0).input.Item)).toMatchObject({ ...pointerKey, queueId: 'QUEUE#MODE2#global#1#2026-07-01' });
+
+    mockSend.mockResolvedValueOnce({ Item: marshall({ ...pointerKey, queueId: 'QUEUE#MODE2#global#1#2026-07-01' }) });
+    await expect(db.getActiveMode2QueueId()).resolves.toBe('QUEUE#MODE2#global#1#2026-07-01');
+    expect(unmarshall(sent(1).input.Key)).toEqual(pointerKey);
+
+    await db.clearActiveMode2QueueId();
+    expect(sent(2).constructor.name).toBe('DeleteItemCommand');
+    expect(unmarshall(sent(2).input.Key)).toEqual(pointerKey);
+  });
+
+  it('getActiveMode2QueueId returns null when Mode 2 is off', async () => {
+    await expect(db.getActiveMode2QueueId()).resolves.toBeNull();
+  });
+
+  it('restoreActiveMode2QueueId writes only when no pointer exists', async () => {
+    await expect(db.restoreActiveMode2QueueId('QUEUE#MODE2#global#1#2026-07-01')).resolves.toBe(true);
+    expect(sent(0).input.ConditionExpression).toBe('attribute_not_exists(pk)');
+    expect(unmarshall(sent(0).input.Item)).toMatchObject({ ...pointerKey, queueId: 'QUEUE#MODE2#global#1#2026-07-01' });
+
+    mockSend.mockRejectedValueOnce(ccf());
+    await expect(db.restoreActiveMode2QueueId('QUEUE#MODE2#global#1#2026-07-02')).resolves.toBe(false);
+  });
+
+  it("addresses backcountry's own pointer item, named by the offering or by its queue id", async () => {
+    const bcKey = { pk: 'MODE2', sk: 'ACTIVE#backcountry' };
+    const bcQueueId = 'QUEUE#MODE2#backcountry#1#2026-07-01';
+    await db.setActiveMode2QueueId(bcQueueId);
+    await db.getActiveMode2QueueId('backcountry');
+    await db.clearActiveMode2QueueId('backcountry');
+    await db.restoreActiveMode2QueueId(bcQueueId);
+    expect(unmarshall(sent(0).input.Item)).toMatchObject({ ...bcKey, queueId: bcQueueId });
+    expect(unmarshall(sent(1).input.Key)).toEqual(bcKey);
+    expect(unmarshall(sent(2).input.Key)).toEqual(bcKey);
+    expect(unmarshall(sent(3).input.Item)).toMatchObject({ ...bcKey, queueId: bcQueueId });
+  });
+});
+
+describe('Mode 2 runs and schedules per offering', () => {
+  it('keeps day use runs under MODE2RUN and backcountry runs under MODE2RUN#backcountry', async () => {
+    await db.getMode2Run('2026-07-01');
+    await db.getMode2Run('2026-07-01', 'backcountry');
+    await db.recordMode2Run('2026-07-01', 'on', { result: 'ok' }, { scheduleId: 's' }, 'backcountry');
+    await db.listMode2Runs('2026-07-01', 'backcountry');
+    expect(unmarshall(sent(0).input.Key)).toEqual({ pk: 'MODE2RUN', sk: '2026-07-01' });
+    expect(unmarshall(sent(1).input.Key)).toEqual({ pk: 'MODE2RUN#backcountry', sk: '2026-07-01' });
+    expect(unmarshall(sent(2).input.Key)).toEqual({ pk: 'MODE2RUN#backcountry', sk: '2026-07-01' });
+    expect(sentValues(3)[':pk']).toBe('MODE2RUN#backcountry');
+  });
+
+  it("lists one offering's schedules; one without an offering is day use's", async () => {
+    mockSend.mockResolvedValue({ Items: [
+      marshall({ pk: 'MODE2SCHEDULE', sk: 'a', scheduleId: 'a' }),
+      marshall({ pk: 'MODE2SCHEDULE', sk: 'b', scheduleId: 'b', offering: 'dayuse' }),
+      marshall({ pk: 'MODE2SCHEDULE', sk: 'c', scheduleId: 'c', offering: 'backcountry' }),
+    ] });
+    expect((await db.listMode2Schedules()).map(s => s.scheduleId)).toEqual(['a', 'b']);
+    expect((await db.listMode2Schedules('backcountry')).map(s => s.scheduleId)).toEqual(['c']);
+  });
+
+  it('returns the deleted schedule, so its offering is known, or null when there was none', async () => {
+    mockSend.mockResolvedValueOnce({ Attributes: marshall({ pk: 'MODE2SCHEDULE', sk: 'c', scheduleId: 'c', offering: 'backcountry' }) });
+    await expect(db.deleteMode2Schedule('c')).resolves.toEqual({ scheduleId: 'c', offering: 'backcountry' });
+    expect(sent(0).input.ReturnValues).toBe('ALL_OLD');
+
+    mockSend.mockRejectedValueOnce(ccf());
+    await expect(db.deleteMode2Schedule('gone')).resolves.toBeNull();
+  });
+});
+
+describe('getActiveMode2Meta', () => {
+  const mode2QueueId = 'QUEUE#MODE2#global#1#2026-07-01';
+  const pointer = { Item: marshall({ pk: 'MODE2', sk: 'ACTIVE', queueId: mode2QueueId }) };
+  const meta = (queueStatus) => ({ Item: marshall({ pk: mode2QueueId, sk: 'META', queueStatus }) });
+  const readKeys = () => mockSend.mock.calls.map(([cmd]) => unmarshall(cmd.input.Key).pk);
+
+  beforeEach(() => {
+    db.clearActiveMode2Cache();
+    // The UTC date (July 2) differs from the queue's: the pointer, not the clock, names it.
+    jest.useFakeTimers({ now: new Date('2026-07-02T01:00:00Z') });
+  });
+  afterEach(() => jest.useRealTimers());
+
+  it("returns the pointed-to queue's META while it is open", async () => {
+    mockSend.mockResolvedValueOnce(pointer).mockResolvedValueOnce(meta('releasing'));
+    await expect(db.getActiveMode2Meta()).resolves.toMatchObject({ pk: mode2QueueId, queueStatus: 'releasing' });
+    expect(readKeys()).toEqual(['MODE2', mode2QueueId]);
+  });
+
+  it('returns null when the pointed-to queue is closed', async () => {
+    mockSend.mockResolvedValueOnce(pointer).mockResolvedValueOnce(meta('closed'));
+    await expect(db.getActiveMode2Meta()).resolves.toBeNull();
+  });
+
+  it('caches the answer, including "Mode 2 off", for 5 seconds', async () => {
+    await expect(db.getActiveMode2Meta()).resolves.toBeNull();
+    jest.advanceTimersByTime(4999);
+    await expect(db.getActiveMode2Meta()).resolves.toBeNull();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+
+    jest.advanceTimersByTime(2);
+    mockSend.mockResolvedValueOnce(pointer).mockResolvedValueOnce(meta('releasing'));
+    await expect(db.getActiveMode2Meta()).resolves.toMatchObject({ queueStatus: 'releasing' });
+    expect(mockSend).toHaveBeenCalledTimes(3);
+  });
+
+  it("caches each offering's answer apart", async () => {
+    await expect(db.getActiveMode2Meta()).resolves.toBeNull();
+    mockSend.mockResolvedValueOnce({ Item: marshall({ pk: 'MODE2', sk: 'ACTIVE#backcountry', queueId: 'QUEUE#MODE2#backcountry#1#2026-07-01' }) })
+      .mockResolvedValueOnce({ Item: marshall({ pk: 'QUEUE#MODE2#backcountry#1#2026-07-01', sk: 'META', queueStatus: 'releasing' }) });
+    await expect(db.getActiveMode2Meta('backcountry')).resolves.toMatchObject({ queueStatus: 'releasing' });
+    expect(unmarshall(sent(1).input.Key)).toEqual({ pk: 'MODE2', sk: 'ACTIVE#backcountry' });
+  });
+
+  it('does not cache a failed read', async () => {
+    mockSend.mockRejectedValueOnce(new Error('throttled'));
+    await expect(db.getActiveMode2Meta()).rejects.toThrow('throttled');
+    mockSend.mockResolvedValueOnce(pointer).mockResolvedValueOnce(meta('releasing'));
+    await expect(db.getActiveMode2Meta()).resolves.toMatchObject({ queueStatus: 'releasing' });
+  });
+});
+
+describe('Mode 2 release writes', () => {
+  it('claimMode2Release moves lastReleasedAt only from the value read', async () => {
+    await expect(db.claimMode2Release(queueId, 1700000000, 1700000300)).resolves.toBe(true);
+    expect(sent(0).input.ConditionExpression).toBe('lastReleasedAt = :read');
+    expect(sentValues(0)).toEqual({ ':now': 1700000300, ':read': 1700000000 });
+
+    await db.claimMode2Release(queueId, 0, 1700000300);
+    expect(sent(1).input.ConditionExpression).toBe('attribute_not_exists(lastReleasedAt) OR lastReleasedAt = :read');
+
+    mockSend.mockRejectedValueOnce(ccf());
+    await expect(db.claimMode2Release(queueId, 1700000000, 1700000300)).resolves.toBe(false);
+  });
+
+  it('setEntryRandomOrder writes only to a waiting entry without an order', async () => {
+    await expect(db.setEntryRandomOrder(queueId, 'u-1', 7)).resolves.toBe(true);
+    expect(sent(0).input.ConditionExpression).toBe('#status = :waiting AND attribute_not_exists(randomOrder)');
+    expect(unmarshall(sent(0).input.Key)).toEqual({ pk: queueId, sk: 'ENTRY#u-1' });
+    expect(sentValues(0)).toMatchObject({ ':order': 7, ':waiting': 'waiting' });
+
+    mockSend.mockRejectedValueOnce(ccf());
+    await expect(db.setEntryRandomOrder(queueId, 'u-1', 7)).resolves.toBe(false);
+  });
+});
+
 describe('queue meta', () => {
   it('getQueueMeta reads the META row and unmarshalls it', async () => {
     mockSend.mockResolvedValue({ Item: marshall({ pk: queueId, sk: 'META', queueStatus: 'open' }) });
@@ -167,12 +319,33 @@ describe('queue entries', () => {
   });
 
   it('setDisconnectedAt and setConnectionId update the entry row', async () => {
-    await db.setDisconnectedAt(queueId, 'u-1');
+    await expect(db.setDisconnectedAt(queueId, 'u-1', 'conn-9')).resolves.toBe(true);
     await db.setConnectionId(queueId, 'u-1', 'conn-9');
     expect(sent(0).input.UpdateExpression).toBe('SET disconnectedAt = :now');
-    expect(sent(1).input.UpdateExpression).toBe('SET connectionId = :cid REMOVE disconnectedAt');
+    expect(sent(0).input.ConditionExpression).toBe('connectionId = :cid');
+    expect(sentValues(0)).toMatchObject({ ':cid': 'conn-9' });
+    expect(sent(1).input.UpdateExpression).toBe('SET connectionId = :cid REMOVE disconnectedAt, tabId');
     expect(sentValues(1)).toEqual({ ':cid': 'conn-9' });
     expect(unmarshall(sent(1).input.Key)).toEqual({ pk: queueId, sk: 'ENTRY#u-1' });
+  });
+
+  it('setConnectionId stores the tab that opened the connection', async () => {
+    await db.setConnectionId(queueId, 'u-1', 'conn-9', 'tab-1');
+    expect(sent(0).input.UpdateExpression).toBe('SET connectionId = :cid, tabId = :tab REMOVE disconnectedAt');
+    expect(sentValues(0)).toEqual({ ':cid': 'conn-9', ':tab': 'tab-1' });
+  });
+
+  it('setAdmissionId writes only while the entry is admitting or admitted', async () => {
+    await expect(db.setAdmissionId(queueId, 'u-1', 'aid-1')).resolves.toBe(true);
+    expect(sent(0).input.ConditionExpression).toBe('#status IN (:admitted, :admitting)');
+    expect(sentValues(0)).toMatchObject({ ':aid': 'aid-1', ':admitted': 'admitted', ':admitting': 'admitting' });
+    mockSend.mockRejectedValueOnce(Object.assign(new Error('cond'), { name: 'ConditionalCheckFailedException' }));
+    await expect(db.setAdmissionId(queueId, 'u-1', 'aid-2')).resolves.toBe(false);
+  });
+
+  it('setDisconnectedAt does nothing when the entry holds a newer connection', async () => {
+    mockSend.mockRejectedValueOnce(Object.assign(new Error('cond'), { name: 'ConditionalCheckFailedException' }));
+    await expect(db.setDisconnectedAt(queueId, 'u-1', 'conn-old')).resolves.toBe(false);
   });
 });
 

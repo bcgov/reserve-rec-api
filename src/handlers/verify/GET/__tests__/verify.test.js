@@ -3,7 +3,7 @@
  *
  * Tests cover:
  * - Hash validation
- * - Admin authorization (via checkAuthContext)
+ * - Admin authorization (via requireAdminEntry)
  * - Booking retrieval
  * - Response shape / PII minimisation
  * - Error handling (invalid hash, missing booking, unauthorized)
@@ -86,9 +86,10 @@ jest.mock('/opt/base', () => {
       QR_HASH: /^[a-f0-9]{16}$/i
     },
     writeAuditLog: jest.fn(),
-    // The handler gates on checkAuthContext(event, 'limited'). Stand in for the real
+    // The handler gates on requireAdminEntry(event, 'parkStaff'). Stand in for the real
     // layer implementation: no authorizer claims -> 401, non-superadmin -> 403.
-    checkAuthContext: jest.fn((event) => {
+    checkFacilityScope: jest.fn(() => ({})),
+    requireAdminEntry: jest.fn((event) => {
       const claims = event?.requestContext?.authorizer?.claims;
       if (!claims) {
         throw new Exception('Unauthorized - Invalid permissions format', { code: 401 });
@@ -137,6 +138,7 @@ describe('Verify Endpoint', () => {
       const hash = url.split('/').pop();
 
       const mockBooking = {
+        schema: 'booking',
         bookingId: bookingId,
         status: 'confirmed',
         startDate: '2025-12-20',
@@ -220,6 +222,7 @@ describe('Verify Endpoint', () => {
       const hash = url.split('/').pop();
 
       mockGetBookingByBookingId.mockResolvedValue({
+        schema: 'booking',
         bookingId: bookingId,
         status: 'confirmed',
       });
@@ -273,6 +276,7 @@ describe('Verify Endpoint', () => {
 
       // Mock booking exists for bookingId2 (to pass timing attack prevention)
       mockGetBookingByBookingId.mockResolvedValue({
+        schema: 'booking',
         bookingId: bookingId2,
         status: 'confirmed',
         startDate: '2025-12-20',
@@ -308,6 +312,7 @@ describe('Verify Endpoint', () => {
       const hash = url.split('/').pop();
 
       const mockBooking = {
+        schema: 'booking',
         bookingId: bookingId,
         status: 'confirmed',
         startDate: '2025-12-20',
@@ -381,6 +386,7 @@ describe('Verify Endpoint', () => {
       const hash = url.split('/').pop();
 
       mockGetBookingByBookingId.mockResolvedValue({
+        schema: 'booking',
         bookingId: bookingId,
         status: 'cancelled',
         startDate: '2025-12-20',
@@ -411,6 +417,7 @@ describe('Verify Endpoint', () => {
       const hash = url.split('/').pop();
 
       mockGetBookingByBookingId.mockResolvedValue({
+        schema: 'booking',
         bookingId: bookingId,
         status: 'in progress',
         checkedInTime: '2025-12-20T18:00:00.000Z',
@@ -537,6 +544,7 @@ describe('Verify Endpoint', () => {
       const hash = url.split('/').pop();
 
       mockGetBookingByBookingId.mockResolvedValue({
+        schema: 'booking',
         bookingId: bookingId,
         status: 'confirmed',
         collectionId: 'bcparks_kootenay',

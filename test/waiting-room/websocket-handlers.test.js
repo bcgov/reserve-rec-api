@@ -4,6 +4,7 @@
 
 jest.mock('/opt/base', () => ({
   logger: { info: jest.fn(), error: jest.fn(), warn: jest.fn(), debug: jest.fn() },
+  redactEvent: jest.requireActual('../../src/layers/base/base').redactEvent,
 }));
 
 jest.mock('../../src/handlers/waiting-room/utils/dynamodb', () => ({
@@ -26,6 +27,7 @@ describe('WebSocket $connect handler', () => {
 
     jest.mock('/opt/base', () => ({
       logger: { info: jest.fn(), error: jest.fn(), warn: jest.fn(), debug: jest.fn() },
+      redactEvent: jest.requireActual('../../src/layers/base/base').redactEvent,
     }));
     jest.mock('../../src/handlers/waiting-room/utils/dynamodb', () => ({
       getQueueEntry: jest.fn(),
@@ -51,6 +53,20 @@ describe('WebSocket $connect handler', () => {
     },
   });
 
+  it('does not write the connection token or cookies to its debug log', async () => {
+    const { logger } = require('/opt/base');
+    db.getQueueEntry.mockResolvedValue(null);
+    await connectHandler.handler({
+      ...makeConnectEvent(),
+      headers: { Cookie: 'bcparks-admission=admission.secret' },
+      queryStringParameters: { token: 'ws.token.secret', queueId: 'QUEUE#x' },
+    });
+    const logged = JSON.stringify(logger.debug.mock.calls);
+    expect(logged).toContain('QUEUE#x');
+    expect(logged).not.toContain('ws.token.secret');
+    expect(logged).not.toContain('admission.secret');
+  });
+
   const waitingEntry = {
     pk: 'QUEUE#golden-ears#camping#standard#2025-06-15',
     sk: 'ENTRY#user-sub-456',
@@ -70,6 +86,7 @@ describe('WebSocket $connect handler', () => {
       'QUEUE#golden-ears#camping#standard#2025-06-15',
       'user-sub-456',
       'conn-abc123',
+      null,
     );
     expect(db.putConnectionRecord).toHaveBeenCalledWith(
       'conn-abc123',
@@ -152,6 +169,7 @@ describe('WebSocket $disconnect handler', () => {
 
     jest.mock('/opt/base', () => ({
       logger: { info: jest.fn(), error: jest.fn(), warn: jest.fn(), debug: jest.fn() },
+      redactEvent: jest.requireActual('../../src/layers/base/base').redactEvent,
     }));
     jest.mock('../../src/handlers/waiting-room/utils/dynamodb', () => ({
       getQueueEntry: jest.fn(),
@@ -183,8 +201,19 @@ describe('WebSocket $disconnect handler', () => {
     expect(db.setDisconnectedAt).toHaveBeenCalledWith(
       'QUEUE#golden-ears#camping#standard#2025-06-15',
       'user-sub-456',
+      'conn-abc123',
     );
     expect(db.deleteConnectionRecord).toHaveBeenCalledWith('conn-abc123');
+  });
+
+  it('still deletes the connection record when the entry has a newer connection', async () => {
+    db.getConnectionRecord.mockResolvedValue({ queueId: 'QUEUE#q', userId: 'user-sub-456' });
+    db.setDisconnectedAt.mockResolvedValue(false);
+    db.deleteConnectionRecord.mockResolvedValue();
+
+    const result = await disconnectHandler.handler(makeDisconnectEvent('conn-old'));
+    expect(result.statusCode).toBe(200);
+    expect(db.deleteConnectionRecord).toHaveBeenCalledWith('conn-old');
   });
 
   it('returns 200 if no connectionId in event (graceful)', async () => {
@@ -211,6 +240,7 @@ describe('WebSocket $default handler', () => {
     jest.resetModules();
     jest.mock('/opt/base', () => ({
       logger: { info: jest.fn(), debug: jest.fn() },
+      redactEvent: jest.requireActual('../../src/layers/base/base').redactEvent,
     }));
     defaultHandler = require('../../src/handlers/waiting-room/websocket/default');
   });

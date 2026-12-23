@@ -40,7 +40,9 @@ jest.mock("../../src/handlers/waiting-room/utils/token", () => ({
 jest.mock("../../src/handlers/waiting-room/utils/secrets", () => ({ getHmacSigningKey: jest.fn() }));
 jest.mock("../../src/handlers/waiting-room/utils/dynamodb", () => ({
   getQueueMeta: jest.fn(),
+  getQueueEntry: jest.fn(),
   buildQueueId: jest.fn(() => "queue-1"),
+  getActiveMode2Meta: jest.fn(),
 }));
 
 const { handler } = require("../../src/handlers/bookings/POST/public");
@@ -351,6 +353,161 @@ describe("Bookings POST handler", () => {
         const result = await handler(event, context);
         expect(result.status).toBe(500);
         expect(eventNames()).toEqual(["event=hold_failed"]);
+      });
+    });
+
+    describe("waiting room enforcement", () => {
+      const { parseAdmissionCookie } = require("../../src/handlers/waiting-room/utils/token");
+      const { getQueueMeta, getActiveMode2Meta } = require("../../src/handlers/waiting-room/utils/dynamodb");
+
+      beforeEach(() => {
+        process.env.WAITING_ROOM_TABLE_NAME = "waiting-room";
+        process.env.HMAC_SIGNING_KEY_ARN = "hmac-key";
+        parseAdmissionCookie.mockReturnValue(null);
+        getQueueMeta.mockResolvedValue(null);
+        // Only day use's Mode 2 is on.
+        getActiveMode2Meta.mockImplementation(async (offering) =>
+          offering === "dayuse" ? { pk: "QUEUE#MODE2#global#1#2026-07-01", queueStatus: "releasing" } : null);
+        createBooking.mockResolvedValue({ requestItems: [] });
+      });
+
+      afterEach(() => {
+        delete process.env.WAITING_ROOM_TABLE_NAME;
+        delete process.env.HMAC_SIGNING_KEY_ARN;
+      });
+
+      it("requires admission while Mode 2 is active and the facility has no queue", async () => {
+        const result = await handler(event, context);
+        expect(result.status).toBe(403);
+        expect(result.data).toMatchObject({ waitingRoom: true, refusal: "waiting_room" });
+        expect(createBooking).not.toHaveBeenCalled();
+      });
+
+      it("books backcountry without admission while day-use Mode 2 is on", async () => {
+        const body = { ...JSON.parse(event.body), activityType: "backcountryCamp" };
+        await handler({ body: JSON.stringify(body) }, context);
+        expect(createBooking).toHaveBeenCalled();
+      });
+
+      it("sends a Mode 2 admission to the facility's open queue instead of booking", async () => {
+        const { validateToken } = require("../../src/handlers/waiting-room/utils/token");
+        const { getHmacSigningKey } = require("../../src/handlers/waiting-room/utils/secrets");
+        getQueueMeta.mockResolvedValue({ queueStatus: "releasing" });
+        parseAdmissionCookie.mockReturnValue("token");
+        getHmacSigningKey.mockResolvedValue("key");
+        validateToken.mockReturnValue({ sid: "test-user-123", fk: "MODE2#global#1", dk: "", off: "dayuse", m: 2 });
+
+        const result = await handler(event, context);
+
+        expect(result.status).toBe(403);
+        expect(result.data).toMatchObject({ waitingRoom: true, queueId: "queue-1", code: "MODE1_QUEUE_OPEN" });
+        expect(createBooking).not.toHaveBeenCalled();
+      });
+
+      describe("per offering", () => {
+        const { validateToken } = require("../../src/handlers/waiting-room/utils/token");
+        const { getHmacSigningKey } = require("../../src/handlers/waiting-room/utils/secrets");
+        const backcountryEvent = { body: JSON.stringify({ ...JSON.parse(event.body), activityType: "backcountryCamp" }) };
+        const backcountryMode2Token = { sid: "test-user-123", fk: "MODE2#backcountry#1", dk: "", off: "backcountry", m: 2 };
+
+        beforeEach(() => {
+          parseAdmissionCookie.mockReturnValue("token");
+          getHmacSigningKey.mockResolvedValue("key");
+        });
+
+        it("refuses a backcountry Mode 2 token for a day-use booking", async () => {
+          validateToken.mockReturnValue(backcountryMode2Token);
+          const result = await handler(event, context);
+          expect(parseAdmissionCookie).toHaveBeenCalledWith("", "dayuse");
+          expect(result.status).toBe(403);
+          expect(result.data).toMatchObject({ code: "OFFERING_MISMATCH" });
+          expect(createBooking).not.toHaveBeenCalled();
+        });
+
+        it("reads the backcountry cookie and books with a backcountry Mode 2 token while backcountry Mode 2 is on", async () => {
+          getActiveMode2Meta.mockImplementation(async (offering) =>
+            offering === "backcountry" ? { pk: "QUEUE#MODE2#backcountry#1#2026-07-01", queueStatus: "releasing" } : null);
+          validateToken.mockReturnValue(backcountryMode2Token);
+          await handler(backcountryEvent, context);
+          expect(getActiveMode2Meta).toHaveBeenCalledWith("backcountry");
+          expect(parseAdmissionCookie).toHaveBeenCalledWith("", "backcountry");
+          expect(createBooking).toHaveBeenCalled();
+        });
+
+        it("refuses a day-use Mode 2 token for a backcountry booking while backcountry Mode 2 is on", async () => {
+          getActiveMode2Meta.mockResolvedValue({ pk: "QUEUE#MODE2#backcountry#1#2026-07-01", queueStatus: "releasing" });
+          validateToken.mockReturnValue({ sid: "test-user-123", fk: "MODE2#global#1", dk: "", off: "dayuse", m: 2 });
+          const result = await handler(backcountryEvent, context);
+          expect(result.data).toMatchObject({ code: "OFFERING_MISMATCH" });
+          expect(createBooking).not.toHaveBeenCalled();
+        });
+      });
+
+      describe("admission id", () => {
+        const { validateToken } = require("../../src/handlers/waiting-room/utils/token");
+        const { getHmacSigningKey } = require("../../src/handlers/waiting-room/utils/secrets");
+        const { getQueueEntry, buildQueueId } = require("../../src/handlers/waiting-room/utils/dynamodb");
+        const mode2Token = { sid: "test-user-123", fk: "MODE2#global#1", dk: "2026-07-01", off: "dayuse", m: 2 };
+        const entryAt = (fields) => async (queueId, userId) =>
+          queueId === "QUEUE#MODE2#global#1#2026-07-01" && userId === "test-user-123" ? { status: "admitted", ...fields } : null;
+
+        beforeEach(() => {
+          parseAdmissionCookie.mockReturnValue("token");
+          getHmacSigningKey.mockResolvedValue("key");
+          buildQueueId.mockImplementation((...parts) => `QUEUE#${parts.join("#")}`);
+        });
+
+        afterEach(() => buildQueueId.mockImplementation(() => "queue-1"));
+
+        it("refuses a token whose admission a later claim replaced", async () => {
+          validateToken.mockReturnValue({ ...mode2Token, aid: "aid-1" });
+          getQueueEntry.mockImplementation(entryAt({ admissionId: "aid-2" }));
+          const result = await handler(event, context);
+          expect(result.status).toBe(403);
+          expect(result.data).toMatchObject({ code: "ADMISSION_SUPERSEDED" });
+          expect(createBooking).not.toHaveBeenCalled();
+        });
+
+        it("books with the token of the latest claim", async () => {
+          validateToken.mockReturnValue({ ...mode2Token, aid: "aid-2" });
+          getQueueEntry.mockImplementation(entryAt({ admissionId: "aid-2" }));
+          await handler(event, context);
+          expect(createBooking).toHaveBeenCalled();
+        });
+
+        it("books when the entry was claimed before admission ids existed", async () => {
+          validateToken.mockReturnValue(mode2Token);
+          getQueueEntry.mockImplementation(entryAt({}));
+          await handler(event, context);
+          expect(createBooking).toHaveBeenCalled();
+        });
+
+        it("refuses with a 503 when the entry read fails", async () => {
+          validateToken.mockReturnValue({ ...mode2Token, aid: "aid-1" });
+          getQueueEntry.mockRejectedValue(new Error("ThrottlingException"));
+          const result = await handler(event, context);
+          expect(result.status).toBe(503);
+          expect(result.data).toMatchObject({ code: "WAITING_ROOM_UNAVAILABLE" });
+          expect(createBooking).not.toHaveBeenCalled();
+        });
+      });
+
+      it("books without admission when Mode 2 is off", async () => {
+        getActiveMode2Meta.mockResolvedValue(null);
+        await handler(event, context);
+        expect(createBooking).toHaveBeenCalled();
+      });
+
+      it.each([
+        ["the queue status read", () => getQueueMeta.mockRejectedValue(new Error("ProvisionedThroughputExceededException"))],
+        ["the Mode 2 read", () => getActiveMode2Meta.mockRejectedValue(new Error("ThrottlingException"))],
+      ])("refuses with a 503 instead of skipping admission when %s fails", async (_, arrange) => {
+        arrange();
+        const result = await handler(event, context);
+        expect(result.status).toBe(503);
+        expect(result.data).toMatchObject({ code: "WAITING_ROOM_UNAVAILABLE" });
+        expect(result.message).toBe("We couldn't confirm your place in the waiting room. Try again in a moment.");
+        expect(createBooking).not.toHaveBeenCalled();
       });
     });
 

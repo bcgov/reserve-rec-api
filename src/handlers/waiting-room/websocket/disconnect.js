@@ -1,6 +1,6 @@
 'use strict';
 
-const { logger } = require('/opt/base');
+const { logger, redactEvent } = require('/opt/base');
 const {
   setDisconnectedAt,
   getConnectionRecord,
@@ -17,7 +17,7 @@ const {
  * Uses the connection record (written by $connect) to map connectionId → (queueId, userId).
  */
 exports.handler = async (event) => {
-  logger.debug('WebSocket $disconnect:', JSON.stringify(event));
+  logger.debug('WebSocket $disconnect:', JSON.stringify(redactEvent(event)));
 
   const connectionId = event.requestContext?.connectionId;
   if (!connectionId) {
@@ -35,12 +35,14 @@ exports.handler = async (event) => {
     const { queueId, userId } = conn;
 
     // Record disconnect time — Cleanup Lambda will handle grace period
-    await setDisconnectedAt(queueId, userId);
+    const recorded = await setDisconnectedAt(queueId, userId, connectionId);
 
     // Remove the connection record
     await deleteConnectionRecord(connectionId);
 
-    logger.info(`WebSocket disconnected: ${connectionId} (${userId} in ${queueId})`);
+    logger.info(recorded
+      ? `WebSocket disconnected: ${connectionId} (${userId} in ${queueId})`
+      : `WebSocket disconnected: ${connectionId} (${userId} in ${queueId}), stale: the entry has a newer connection`);
     return { statusCode: 200 };
 
   } catch (err) {

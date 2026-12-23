@@ -792,6 +792,8 @@ async function fetchProducts(collectionId, activityType, activityId, productId, 
         activityId,
         productId
       );
+      // A draft opened by URL is treated as not found, like a soft-deleted one.
+      if (onlyVisible && res?.isVisible === false) res = null;
     }
     // Get all products for this activity
     else {

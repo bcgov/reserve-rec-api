@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const { DAYUSE, OFFERING_IDS, facilityScope } = require('./offerings');
 
 /**
  * Generates an HMAC-SHA256 admission token.
@@ -15,18 +16,38 @@ const crypto = require('crypto');
  */
 function generateToken(sub, facilityKey, dateKey, secretKey, ttlMinutes = 15) {
   const now = Math.floor(Date.now() / 1000);
+  return signToken(sub, facilityKey, dateKey, secretKey, now, now + ttlMinutes * 60);
+}
+
+function signToken(sub, facilityKey, dateKey, secretKey, iat, exp, aid) {
   const nonce = crypto.randomBytes(16).toString('hex');
-  const payload = {
-    sid: sub,
-    fk: facilityKey,
-    dk: dateKey,
-    iat: now,
-    exp: now + ttlMinutes * 60,
-    nonce,
-  };
+  const { off, m } = facilityScope(facilityKey);
+  const payload = { sid: sub, fk: facilityKey, dk: dateKey, off, m, iat, exp, nonce, ...(aid && { aid }) };
   const payloadB64 = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const sig = crypto.createHmac('sha256', secretKey).update(payloadB64).digest('hex');
   return `${payloadB64}.${sig}`;
+}
+
+/**
+ * Issues an admission token and its Set-Cookie header, both expiring at the earlier of
+ * now + ttlMinutes and notAfter, so neither outlives the entry's admission window.
+ *
+ * @param {string} sub - Cognito user sub
+ * @param {string} facilityKey - collectionId#activityType#activityId
+ * @param {string} dateKey - startDate (YYYY-MM-DD)
+ * @param {string} secretKey - HMAC signing key from Secrets Manager
+ * @param {number} ttlMinutes - Token TTL in minutes
+ * @param {number} notAfter - Latest allowed expiry (epoch seconds)
+ * @param {string} [aid] - Admission id of the claim, matched against the entry at booking
+ * @returns {{token: string, exp: number, cookie: string}|null} null if the window has closed
+ */
+function issueAdmission(sub, facilityKey, dateKey, secretKey, ttlMinutes, notAfter, aid) {
+  const now = Math.floor(Date.now() / 1000);
+  const exp = Math.min(now + ttlMinutes * 60, notAfter);
+  // Also false for NaN, so a missing notAfter refuses rather than issuing uncapped.
+  if (!(exp > now)) return null;
+  const token = signToken(sub, facilityKey, dateKey, secretKey, now, exp, aid);
+  return { token, exp, cookie: admissionCookie(token, exp - now, facilityScope(facilityKey).off) };
 }
 
 /**
@@ -74,46 +95,41 @@ function validateToken(tokenStr, secretKey) {
 }
 
 /**
- * Parses the bcparks-admission cookie from a cookie header string.
+ * Parses an offering's admission cookie from a cookie header string.
  *
  * @param {string} cookieHeader - Cookie header value
+ * @param {string} offering - Whose cookie to read
  * @returns {string|null} Token string or null
  */
-function parseAdmissionCookie(cookieHeader) {
+function parseAdmissionCookie(cookieHeader, offering = DAYUSE) {
   if (!cookieHeader) return null;
+  const cookieName = OFFERING_IDS[offering].cookieName;
   const cookies = cookieHeader.split(';').map(c => c.trim());
   for (const cookie of cookies) {
     const [name, ...rest] = cookie.split('=');
-    if (name.trim() === 'bcparks-admission') {
+    if (name.trim() === cookieName) {
       return rest.join('=').trim();
     }
   }
   return null;
 }
 
-/**
- * Builds a Set-Cookie header value for the admission token.
- *
- * @param {string} token - Token string
- * @param {number} ttlMinutes - TTL in minutes
- * @returns {string} Set-Cookie header value
- */
-function buildAdmissionCookieHeader(token, ttlMinutes) {
-  const maxAge = ttlMinutes * 60;
-  return `bcparks-admission=${token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${maxAge}`;
+function admissionCookie(token, maxAgeSeconds, offering) {
+  // Lax so a link from another site still carries it; booking also needs the bearer token, so Strict adds no CSRF guard.
+  return `${OFFERING_IDS[offering].cookieName}=${token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}`;
 }
 
 /**
- * Builds a Set-Cookie header that clears the admission cookie.
+ * Builds a Set-Cookie header that clears an offering's admission cookie.
  */
-function clearAdmissionCookieHeader() {
-  return 'bcparks-admission=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0';
+function clearAdmissionCookieHeader(offering = DAYUSE) {
+  return admissionCookie('', 0, offering);
 }
 
 module.exports = {
   generateToken,
   validateToken,
   parseAdmissionCookie,
-  buildAdmissionCookieHeader,
+  issueAdmission,
   clearAdmissionCookieHeader,
 };

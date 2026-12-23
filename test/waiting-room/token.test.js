@@ -1,6 +1,6 @@
 'use strict';
 
-const { generateToken, validateToken, parseAdmissionCookie, buildAdmissionCookieHeader, clearAdmissionCookieHeader } = require('../../src/handlers/waiting-room/utils/token');
+const { generateToken, validateToken, parseAdmissionCookie, issueAdmission, clearAdmissionCookieHeader } = require('../../src/handlers/waiting-room/utils/token');
 
 const SECRET = 'test-hmac-secret-key-for-unit-tests';
 
@@ -23,6 +23,15 @@ describe('token utilities', () => {
       expect(payload.exp).toBeDefined();
       expect(payload.nonce).toBeDefined();
       expect(payload.exp - payload.iat).toBe(15 * 60);
+    });
+
+    it.each([
+      ['a day-use Mode 1', 'coll#dayuse#1', { off: 'dayuse', m: 1 }],
+      ['a backcountry Mode 1', 'coll#backcountryCamp#1', { off: 'backcountry', m: 1 }],
+      ['the Mode 2', 'MODE2#global#1', { off: 'dayuse', m: 2 }],
+    ])('signs the offering and mode of %s queue', (_, facilityKey, scope) => {
+      const payload = validateToken(generateToken('user-123', facilityKey, '2025-06-15', SECRET), SECRET);
+      expect({ off: payload.off, m: payload.m }).toEqual(scope);
     });
 
     it('uses unique nonces for two tokens generated at the same time', () => {
@@ -81,6 +90,13 @@ describe('token utilities', () => {
       expect(parseAdmissionCookie(header)).toBe('payload.sig');
     });
 
+    it("reads only the asked offering's cookie", () => {
+      const header = 'bcparks-admission=day.sig; bcparks-admission-backcountry=bc.sig';
+      expect(parseAdmissionCookie(header)).toBe('day.sig');
+      expect(parseAdmissionCookie(header, 'backcountry')).toBe('bc.sig');
+      expect(parseAdmissionCookie('bcparks-admission=day.sig', 'backcountry')).toBeNull();
+    });
+
     it('returns null when cookie is absent', () => {
       expect(parseAdmissionCookie('session=abc; other=xyz')).toBeNull();
     });
@@ -91,10 +107,24 @@ describe('token utilities', () => {
     });
   });
 
-  describe('buildAdmissionCookieHeader', () => {
-    it('builds the correct Set-Cookie header', () => {
-      const header = buildAdmissionCookieHeader('mytoken', 15);
-      expect(header).toBe('bcparks-admission=mytoken; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=900');
+  describe('issueAdmission', () => {
+    it('builds a locked-down cookie carrying the token for the full TTL inside a longer window', () => {
+      const now = Math.floor(Date.now() / 1000);
+      const { token, cookie } = issueAdmission('user-123', 'fk', 'dk', SECRET, 15, now + 3600);
+      expect(cookie).toBe(`bcparks-admission=${token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=900`);
+    });
+
+    it("names the cookie after the facility key's offering", () => {
+      const now = Math.floor(Date.now() / 1000);
+      for (const fk of ['MODE2#backcountry#1', 'park#backcountryCamp#1']) {
+        const { token, cookie } = issueAdmission('user-123', fk, 'dk', SECRET, 15, now + 3600);
+        expect(cookie).toMatch(new RegExp(`^bcparks-admission-backcountry=${token.replace('.', '\\.')};`));
+      }
+      expect(issueAdmission('user-123', 'MODE2#global#1', 'dk', SECRET, 15, now + 3600).cookie).toMatch(/^bcparks-admission=/);
+    });
+
+    it('refuses to issue when no window end is known', () => {
+      expect(issueAdmission('user-123', 'fk', 'dk', SECRET, 15, undefined)).toBeNull();
     });
   });
 

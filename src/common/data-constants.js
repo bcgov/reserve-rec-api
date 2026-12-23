@@ -96,6 +96,15 @@ const BOOKING_STATUSES = {
 
 const BOOKING_STATUS_ENUMS = Object.values(BOOKING_STATUSES);
 
+// Payment attempt states, stored as the existing transaction status strings.
+const TRANSACTION_STATUSES = {
+  PENDING: 'in progress',
+  SUCCESS: 'paid',
+  FAILED: 'failed',
+  UNKNOWN: 'unknown',
+  VOIDED: 'void',
+};
+
 const TRANSACTION_STATUS_ENUMS = [
   'in progress',
   'paid',
@@ -146,10 +155,14 @@ const DEFAULT_MAX_BOOKING_DAYS_AHEAD = 2;
 const DEFAULT_MAX_OCCUPANTS = 4;
 const DEFAULT_MAX_VEHICLES = 1;
 
+// Waiver configuration
+const CURRENT_WAIVER_VERSION = "waiver.pdf";
+
 module.exports = {
   DEFAULT_API_UPDATE_CONFIG,
   DURATION_PROPERTY_ENUMS,
   TIME_24H_ENUMS,
+  TRANSACTION_STATUSES,
   TRANSACTION_STATUS_ENUMS,
   INVENTORY_STATUS_ENUMS,
   ALLOWED_FILTERS,
@@ -169,5 +182,6 @@ module.exports = {
   DEFAULT_TAX_PERCENT,
   DEFAULT_MAX_BOOKING_DAYS_AHEAD,
   DEFAULT_MAX_OCCUPANTS,
-  DEFAULT_MAX_VEHICLES
+  DEFAULT_MAX_VEHICLES,
+  CURRENT_WAIVER_VERSION
 };

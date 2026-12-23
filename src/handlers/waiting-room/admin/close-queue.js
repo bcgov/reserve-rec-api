@@ -1,12 +1,16 @@
 'use strict';
 
-const { Exception, logger, sendResponse } = require('/opt/base');
+const { Exception, logger, sendResponse, checkAuthContext } = require('/opt/base');
 const { getQueueMeta, updateQueueMetaStatus, queryQueueEntries, updateQueueEntryStatus } = require('../utils/dynamodb');
+const { queueOffering } = require('../utils/offerings');
+const { notifyWaitingRoomChanged } = require('../utils/notify-admin');
 
 exports.handler = async (event) => {
   logger.info('WaitingRoom admin CLOSE-QUEUE');
 
   try {
+    checkAuthContext(event, 'superadmin');
+
     const queueId = event?.pathParameters?.queueId
       ? decodeURIComponent(event.pathParameters.queueId)
       : null;
@@ -69,6 +73,7 @@ exports.handler = async (event) => {
     }
 
     logger.info(`Force-closed queue ${queueId}, abandoned ${abandonedCount} entries`);
+    await notifyWaitingRoomChanged({ offering: queueOffering(queueId), id: queueId });
 
     return sendResponse(200, { queueId, closedAt: now, abandonedCount }, 'Queue closed');
 
