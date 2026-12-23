@@ -99,7 +99,7 @@ describe('POST /search (public)', () => {
       const { bool } = sentBody().query;
       expect(bool.should).toEqual([
         { bool: { must: [{ query_string: { query: 'Mount Seymour' } }] } },
-        { terms: { 'collectionId.keyword': ['bcparks_15'], boost: 10 } },
+        { terms: { collectionId: ['bcparks_15'], boost: 10 } },
       ]);
       expect(bool.must).toBeUndefined();
       expect(bool.minimum_should_match).toBe(1);
@@ -112,7 +112,7 @@ describe('POST /search (public)', () => {
       const lookup = opensearch.client.search.mock.calls[0][0];
       expect(lookup.body.query.bool).toEqual({
         must: [{ match: { displayName: { query: 'Mount Seymour', operator: 'and' } } }],
-        filter: [{ term: { 'schema.keyword': 'collection' } }],
+        filter: [{ term: { schema: 'collection' } }],
       });
       // isVisible has to be fetched for hidden parks to be skipped
       expect(lookup._source).toEqual(['collectionId', 'isVisible']);
@@ -128,6 +128,31 @@ describe('POST /search (public)', () => {
     it('does not expand a hidden park', async () => {
       respondWithParks([park('bcparks_99', { isVisible: false })]);
       await handler(post({ text: 'Draft Park' }), {});
+      expect(sentBody().query.bool.should).toBeUndefined();
+      expect(sentRequest().size).toBe(10);
+    });
+
+    it('expands up to 5 parks', async () => {
+      respondWithParks([1, 2, 3, 4, 5].map((n) => park(`bcparks_${n}`)));
+      await handler(post({ text: 'Garibaldi' }), {});
+      expect(sentBody().query.bool.should[1].terms.collectionId).toHaveLength(5);
+    });
+
+    it('does not expand a common word that matches many parks', async () => {
+      respondWithParks([1, 2, 3, 4, 5, 6].map((n) => park(`bcparks_${n}`)));
+      await handler(post({ text: 'park' }), {});
+      expect(sentBody().query.bool.should).toBeUndefined();
+      expect(sentBody().query.bool.must).toEqual([{ query_string: { query: 'park' } }]);
+      expect(sentRequest().size).toBe(10);
+    });
+
+    it('still searches when the park lookup fails', async () => {
+      jest.spyOn(opensearch.client, 'search')
+        .mockRejectedValueOnce(new Error('lookup down'))
+        .mockResolvedValue({ body: { hits: { total: { value: 1 }, hits: [visible] } } });
+      const res = await handler(post({ text: 'Golden Ears' }), {});
+      expect(res.statusCode).toBe(200);
+      expect(JSON.parse(res.body).data.hits).toHaveLength(1);
       expect(sentBody().query.bool.should).toBeUndefined();
       expect(sentRequest().size).toBe(10);
     });
