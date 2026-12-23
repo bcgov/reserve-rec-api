@@ -1,5 +1,6 @@
 // Import necessary libraries and modules
 const {
+  client,
   OSQuery,
   OPENSEARCH_REFERENCE_DATA_INDEX_NAME,
   nonKeyableTerms,
@@ -16,6 +17,29 @@ const toPublicHit = (hit) => ({
   ...hit,
   _source: filterByRole(hit._source, "default", PUBLIC_ROLE_FILTERS),
 });
+
+// Facilities, activities and products don't carry their park's name, so a search for a park
+// has to find them by the park's collectionId. Every word must match, or "Mount Seymour"
+// would also bring in other parks.
+const findParksByName = async (text) => {
+  const response = await client.search({
+    index: OPENSEARCH_REFERENCE_DATA_INDEX_NAME,
+    size: 100,
+    _source: ["collectionId", "isVisible"],
+    body: {
+      query: {
+        bool: {
+          must: [{ match: { displayName: { query: text, operator: "and" } } }],
+          filter: [{ term: { "schema.keyword": "collection" } }],
+        },
+      },
+    },
+  });
+  return (response?.body?.hits?.hits || [])
+    .filter(isPublicHit)
+    .map((hit) => hit._source?.collectionId)
+    .filter(Boolean);
+};
 
 // Lambda function entry point
 exports.handler = async function (event, context) {
@@ -176,6 +200,21 @@ exports.handler = async function (event, context) {
       } else {
         // Standard query string search
         query.addMatchQueryStringRule(userQuery);
+      }
+
+      const parkIds = await findParksByName(userQuery);
+      if (parkIds.length) {
+        const { must, ...bool } = query.query.bool;
+        query.query.bool = {
+          ...bool,
+          should: [
+            { bool: { must } },
+            // Boosted so the park's own inventory ranks above loose text matches
+            { terms: { "collectionId.keyword": parkIds, boost: 10 } },
+          ],
+        };
+        // A park can hold more than the default 10 results
+        if (!body.size) query.size = 100;
       }
     }
 

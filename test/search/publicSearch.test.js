@@ -6,7 +6,9 @@ const { handler } = require('../../src/handlers/search/POST/admin');
 const hit = (id, source, score = 1) => ({ _id: id, _score: score, _source: source });
 const respondWith = (hits) => jest.spyOn(opensearch.client, 'search').mockResolvedValue({ body: { hits: { total: { value: hits.length }, hits } } });
 const post = (body) => ({ httpMethod: 'POST', body: JSON.stringify(body), headers: {} });
-const sentBody = () => opensearch.client.search.mock.calls[0][0].body;
+// The search itself is always the last request; a text search looks up matching parks first.
+const sentRequest = () => opensearch.client.search.mock.calls.at(-1)[0];
+const sentBody = () => sentRequest().body;
 
 const visible = hit('a', { displayName: 'Golden Ears', adminNotes: 'secret', isVisible: true }, 5);
 const hidden = hit('b', { displayName: 'Draft Park', isVisible: false }, 4);
@@ -83,6 +85,58 @@ describe('POST /search (public)', () => {
       { match: { searchTerms: { query: 'gold', fuzziness: 'AUTO', prefix_length: 1, max_expansions: 50, boost: 1 } } },
     ]);
     expect(opensearch.client.search.mock.calls[0][0].size).toBe(3);
+  });
+
+  describe('when the text names a park', () => {
+    const park = (id, source = {}) => hit(`collection#${id}`, { collectionId: id, ...source });
+    const respondWithParks = (parks) => jest.spyOn(opensearch.client, 'search')
+      .mockResolvedValueOnce({ body: { hits: { hits: parks } } })
+      .mockResolvedValue({ body: { hits: { total: { value: 0 }, hits: [] } } });
+
+    it('also asks for everything in that park, without a 10 result cut-off', async () => {
+      respondWithParks([park('bcparks_15')]);
+      await handler(post({ text: 'Mount Seymour' }), {});
+      const { bool } = sentBody().query;
+      expect(bool.should).toEqual([
+        { bool: { must: [{ query_string: { query: 'Mount Seymour' } }] } },
+        { terms: { 'collectionId.keyword': ['bcparks_15'], boost: 10 } },
+      ]);
+      expect(bool.must).toBeUndefined();
+      expect(bool.minimum_should_match).toBe(1);
+      expect(sentRequest().size).toBe(100);
+    });
+
+    it('looks up parks only, and needs every word to match the name', async () => {
+      respondWithParks([]);
+      await handler(post({ text: 'Mount Seymour' }), {});
+      const lookup = opensearch.client.search.mock.calls[0][0];
+      expect(lookup.body.query.bool).toEqual({
+        must: [{ match: { displayName: { query: 'Mount Seymour', operator: 'and' } } }],
+        filter: [{ term: { 'schema.keyword': 'collection' } }],
+      });
+      // isVisible has to be fetched for hidden parks to be skipped
+      expect(lookup._source).toEqual(['collectionId', 'isVisible']);
+    });
+
+    it('keeps the filters and the requested size', async () => {
+      respondWithParks([park('bcparks_15')]);
+      await handler(post({ text: 'Mount Seymour', schema: 'facility', size: 5 }), {});
+      expect(sentBody().query.bool.filter).toEqual([{ terms: { schema: ['facility'] } }]);
+      expect(sentRequest().size).toBe(5);
+    });
+
+    it('does not expand a hidden park', async () => {
+      respondWithParks([park('bcparks_99', { isVisible: false })]);
+      await handler(post({ text: 'Draft Park' }), {});
+      expect(sentBody().query.bool.should).toBeUndefined();
+      expect(sentRequest().size).toBe(10);
+    });
+
+    it('skips the park lookup when there is no text', async () => {
+      respondWithParks([]);
+      await handler(post({ schema: 'facility' }), {});
+      expect(opensearch.client.search).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('returns 400 when OpenSearch fails', async () => {
