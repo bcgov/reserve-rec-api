@@ -7,6 +7,7 @@ const defaults = {
   resources: {
     migrateEmailPostFunction: { name: "MigrateEmailPOST" },
     migrateConfirmPostFunction: { name: "MigrateConfirmPOST" },
+    migrateStatusPostFunction: { name: "MigrateStatusPOST" },
   },
 };
 
@@ -26,12 +27,14 @@ class PublicMigrateConstruct extends LambdaConstruct {
     this.migrateEmailResource =
       this.migrateMigrateIdResource.addResource("email");
     this.migrateConfirmResource = this.migrateResource.addResource("confirm");
+    this.migrateStatusResource = this.migrateResource.addResource("status");
 
     this.addCorsPreflightForResources([
       this.migrateResource,
       this.migrateMigrateIdResource,
       this.migrateEmailResource,
       this.migrateConfirmResource,
+      this.migrateStatusResource,
     ]);
 
     this.migrateEmailPostFunction = this.generateBasicLambdaFn(
@@ -152,6 +155,39 @@ class PublicMigrateConstruct extends LambdaConstruct {
     this.migrateConfirmResource.addMethod(
       "POST",
       new apigw.LambdaIntegration(this.migrateConfirmPostFunction),
+      { authorizationType: apigw.AuthorizationType.NONE },
+    );
+
+    // Read-only status check for the emailed link, called when the confirm page loads
+    this.migrateStatusPostFunction = this.generateBasicLambdaFn(
+      scope,
+      "migrateStatusPostFunction",
+      "src/handlers/migrate/POST",
+      "status.handler",
+      {
+        memorySize: 256,
+        timeout: Duration.seconds(10),
+      },
+    );
+
+    this.migrateStatusPostFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["dynamodb:GetItem"],
+        resources: [props.referenceDataTableArn],
+      }),
+    );
+
+    this.migrateStatusPostFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        // Only the globalId index is queried
+        actions: ["dynamodb:Query"],
+        resources: [`${props.transactionalDataTableArn}/index/*`],
+      }),
+    );
+
+    this.migrateStatusResource.addMethod(
+      "POST",
+      new apigw.LambdaIntegration(this.migrateStatusPostFunction),
       { authorizationType: apigw.AuthorizationType.NONE },
     );
   }

@@ -1,0 +1,590 @@
+[
+  {
+    "createdAt": "2026-02-25T10:00:00Z",
+    "description": "This is the standard change policy for day-use products in summer 2026. No changes or cancellations are allowed under this policy.",
+    "displayName": "Standard Day Use Change Policy #1 (Summer 2026)",
+    "globalId": "550e8400-e29b-41d4-a716-446655440000",
+    "gsipk": "policy::change",
+    "gsisk": "true",
+    "isLatest": true,
+    "lastUpdated": "2026-02-25T10:00:00Z",
+    "pk": "policy::change::1",
+    "policyId": "1",
+    "policyIdVersion": 1,
+    "policyType": "change",
+    "productDateRules": {
+      "isCancellationAllowed": false,
+      "isChangeAllowed": false
+    },
+    "productRules": {
+      "isCancellationAllowed": false,
+      "isChangeAllowed": false
+    },
+    "schema": "policy",
+    "sk": "v1"
+  },
+  {
+    "createdAt": "2026-02-25T10:00:00Z",
+    "description": "This is the standard fee policy for day-use offerings. There is no fee associated with this policy.",
+    "displayName": "Standard Day Use Fee Policy",
+    "globalId": "d9f8c7e6-5a4b-4c3d-9e2f-1a0b5c6d7e8f",
+    "gsipk": "policy::fee",
+    "gsisk": "true",
+    "isLatest": false,
+    "lastUpdated": "2026-02-25T10:00:00Z",
+    "pk": "policy::fee::1",
+    "policyId": "1",
+    "policyIdVersion": 1,
+    "policyType": "fee",
+    "productDateRules": {
+      "feeSchedule": [],
+      "lineItems": []
+    },
+    "productRules": {
+      "feeSchedule": [],
+      "lineItems": [
+        {
+          "discountsApplied": [],
+          "id": "noCharge",
+          "if": [],
+          "isReturnable": false,
+          "label": "Free",
+          "quantity": {
+            "type": "constant",
+            "value": 1
+          },
+          "rate": {
+            "type": "constant",
+            "value": 0
+          },
+          "taxApplied": [],
+          "type": "free"
+        }
+      ]
+    },
+    "schema": "policy",
+    "sk": "v1"
+  },
+  {
+    "createdAt": "2026-02-25T10:00:00Z",
+    "description": "This is the standard party policy for day-use vehicle offerings in summer 2026.",
+    "displayName": "Standard day-use vehicle party policy #1 (Summer 2026)",
+    "globalId": "d9f8c7e6-5a4b-4c3d-9e2f-1a0b5c6d7e8f",
+    "gsipk": "policy::party",
+    "gsisk": "true",
+    "isLatest": true,
+    "lastUpdated": "2026-02-25T10:00:00Z",
+    "pk": "policy::party::1",
+    "policyId": "1",
+    "policyIdVersion": 1,
+    "policyType": "party",
+    "productRules": {
+      "partyCategories": [
+        {
+          "id": "passes",
+          "label": "Number of Passes",
+          "maxCount": 1,
+          "minCount": 1
+        }
+      ],
+      "partyCompositionRules": []
+    },
+    "schema": "policy",
+    "sk": "v1"
+  },
+  {
+    "createdAt": "2026-02-25T10:00:00Z",
+    "description": "This is the standard party policy for day-use trail offerings in summer 2026.",
+    "displayName": "Standard day-use trail party policy #1 (Summer 2026)",
+    "globalId": "d9f8c7e6-5a4b-4c3d-9e2f-1a0b5c6d7e8f",
+    "gsipk": "policy::party",
+    "gsisk": "true",
+    "isLatest": true,
+    "lastUpdated": "2026-02-25T10:00:00Z",
+    "pk": "policy::party::2",
+    "policyId": "2",
+    "policyIdVersion": 1,
+    "policyType": "party",
+    "productRules": {
+      "partyCategories": [
+        {
+          "id": "passes",
+          "label": "Number of Passes",
+          "maxCount": 4,
+          "minCount": 1
+        }
+      ],
+      "partyCompositionRules": []
+    },
+    "schema": "policy",
+    "sk": "v1"
+  },
+  {
+    "createdAt": "2026-02-25T10:00:00Z",
+    "description": "",
+    "displayName": "Standard day-use all day reservation policy #1 (Summer 2026)",
+    "globalId": "d9f8c7e6-5a4b-4c3d-9e2f-1a0b5c6d7e8f",
+    "gsipk": "policy::reservation",
+    "gsisk": "true",
+    "isLatest": true,
+    "lastUpdated": "2026-02-25T10:00:00Z",
+    "pk": "policy::reservation::1",
+    "policyId": "1",
+    "policyIdVersion": 1,
+    "policyType": "reservation",
+    "productDateRules": {
+      "isDiscoverable": true,
+      "isReservable": true,
+      "maxDailyInventory": 4,
+      "minDailyInventory": 1,
+      "temporalAnchors": [
+        {
+          "fixedDateTime": "2026-01-01",
+          "id": "discoveryWindowOpen",
+          "label": "Discovery Window Open",
+          "timeOfDay": {
+            "hour": 7
+          }
+        },
+        {
+          "fixedDateTime": "2026-12-31T23:59:59-08:00",
+          "id": "discoveryWindowClose",
+          "label": "Discovery Window Close",
+          "timeOfDay": {
+            "hour": 17
+          }
+        },
+        {
+          "anchorRef": "productDate",
+          "id": "checkInTime",
+          "label": "Check-In Time",
+          "timeOfDay": {
+            "hour": 7
+          }
+        },
+        {
+          "anchorRef": "productDate",
+          "id": "checkOutTime",
+          "label": "Check-Out Time",
+          "timeOfDay": {
+            "hour": 17
+          }
+        },
+        {
+          "anchorRef": "productDate",
+          "duration": {
+            "days": 1,
+            "direction": "after"
+          },
+          "id": "noShowTime",
+          "label": "No-Show Time",
+          "timeOfDay": {
+            "hour": 17
+          }
+        }
+      ],
+      "temporalWindows": [
+        {
+          "close": {
+            "anchorRef": "discoveryWindowClose",
+            "keepInputTime": true
+          },
+          "id": "discoveryWindow",
+          "label": "Discovery Window",
+          "open": {
+            "anchorRef": "discoveryWindowOpen",
+            "keepInputTime": true
+          }
+        },
+        {
+          "close": {
+            "anchorRef": "productDate",
+            "timeOfDay": {
+              "hour": 17
+            }
+          },
+          "id": "reservationWindow",
+          "label": "Reservation Window",
+          "open": {
+            "anchorRef": "productDate",
+            "duration": {
+              "days": 2,
+              "direction": "before"
+            },
+            "timeOfDay": {
+              "hour": 7
+            }
+          }
+        }
+      ]
+    },
+    "productRules": {
+      "availabilityEstimationPattern": {
+        "cadence": {
+          "id": "5min",
+          "label": "Every 5 minutes"
+        },
+        "estimationMode": "tiered",
+        "tiers": [
+          {
+            "id": "full",
+            "label": "Full",
+            "maxPercentage": 0
+          },
+          {
+            "id": "low",
+            "label": "Low",
+            "maxPercentage": 0.25
+          },
+          {
+            "id": "medium",
+            "label": "Medium",
+            "maxPercentage": 0.75
+          },
+          {
+            "id": "high",
+            "label": "High",
+            "maxPercentage": 1
+          }
+        ]
+      },
+      "holdDuration": {
+        "minutes": 15
+      },
+      "isDiscoverable": true,
+      "isReservable": true,
+      "maxTotalDays": 1,
+      "minTotalDays": 1,
+      "temporalWindows": [
+        {
+          "close": {
+            "anchorRef": "discoveryWindowEnd"
+          },
+          "id": "discoveryWindow",
+          "label": "Discovery Window",
+          "open": {
+            "anchorRef": "discoveryWindowStart"
+          }
+        }
+      ]
+    },
+    "reservationContext": {
+      "discoveryWindowEnd": "2026-12-31T23:59:59-08:00",
+      "discoveryWindowStart": "2026-01-01T07:00:00-08:00"
+    },
+    "schema": "policy",
+    "sk": "v1"
+  },
+  {
+    "createdAt": "2026-02-25T10:00:00Z",
+    "description": "",
+    "displayName": "Standard day-use AM reservation policy #1 (Summer 2026)",
+    "globalId": "d9f8c7e6-5a4b-4c3d-9e2f-1a0b5c6d7e8f",
+    "gsipk": "policy::reservation",
+    "gsisk": "true",
+    "isLatest": true,
+    "lastUpdated": "2026-02-25T10:00:00Z",
+    "pk": "policy::reservation::2",
+    "policyId": "2",
+    "policyIdVersion": 1,
+    "policyType": "reservation",
+    "productDateRules": {
+      "isDiscoverable": true,
+      "isReservable": true,
+      "maxDailyInventory": 4,
+      "minDailyInventory": 1,
+      "temporalAnchors": [
+        {
+          "fixedDateTime": "2026-01-01",
+          "id": "discoveryWindowOpen",
+          "label": "Discovery Window Open",
+          "timeOfDay": {
+            "hour": 7
+          }
+        },
+        {
+          "fixedDateTime": "2026-12-31T23:59:59-08:00",
+          "id": "discoveryWindowClose",
+          "label": "Discovery Window Close",
+          "timeOfDay": {
+            "hour": 13
+          }
+        },
+        {
+          "anchorRef": "productDate",
+          "id": "checkInTime",
+          "label": "Check-In Time",
+          "timeOfDay": {
+            "hour": 7
+          }
+        },
+        {
+          "anchorRef": "productDate",
+          "id": "checkOutTime",
+          "label": "Check-Out Time",
+          "timeOfDay": {
+            "hour": 13
+          }
+        },
+        {
+          "anchorRef": "productDate",
+          "duration": {
+            "days": 1,
+            "direction": "after"
+          },
+          "id": "noShowTime",
+          "label": "No-Show Time",
+          "timeOfDay": {
+            "hour": 13
+          }
+        }
+      ],
+      "temporalWindows": [
+        {
+          "close": {
+            "anchorRef": "discoveryWindowClose",
+            "keepInputTime": true
+          },
+          "id": "discoveryWindow",
+          "label": "Discovery Window",
+          "open": {
+            "anchorRef": "discoveryWindowOpen",
+            "keepInputTime": true
+          }
+        },
+        {
+          "close": {
+            "anchorRef": "productDate",
+            "timeOfDay": {
+              "hour": 13
+            }
+          },
+          "id": "reservationWindow",
+          "label": "Reservation Window",
+          "open": {
+            "anchorRef": "productDate",
+            "duration": {
+              "days": 2,
+              "direction": "before"
+            },
+            "timeOfDay": {
+              "hour": 7
+            }
+          }
+        }
+      ]
+    },
+    "productRules": {
+      "availabilityEstimationPattern": {
+        "cadence": {
+          "id": "5min",
+          "label": "Every 5 minutes"
+        },
+        "estimationMode": "tiered",
+        "tiers": [
+          {
+            "id": "full",
+            "label": "Full",
+            "maxPercentage": 0
+          },
+          {
+            "id": "low",
+            "label": "Low",
+            "maxPercentage": 0.25
+          },
+          {
+            "id": "medium",
+            "label": "Medium",
+            "maxPercentage": 0.75
+          },
+          {
+            "id": "high",
+            "label": "High",
+            "maxPercentage": 1
+          }
+        ]
+      },
+      "holdDuration": {
+        "minutes": 15
+      },
+      "isDiscoverable": true,
+      "isReservable": true,
+      "maxTotalDays": 1,
+      "minTotalDays": 1,
+      "temporalWindows": [
+        {
+          "close": {
+            "anchorRef": "discoveryWindowEnd"
+          },
+          "id": "discoveryWindow",
+          "label": "Discovery Window",
+          "open": {
+            "anchorRef": "discoveryWindowStart"
+          }
+        }
+      ]
+    },
+    "reservationContext": {
+      "discoveryWindowEnd": "2026-12-31T23:59:59-08:00",
+      "discoveryWindowStart": "2026-01-01T07:00:00-08:00"
+    },
+    "schema": "policy",
+    "sk": "v1"
+  },
+  {
+    "createdAt": "2026-02-25T10:00:00Z",
+    "description": "",
+    "displayName": "Standard day-use PM reservation policy #1 (Summer 2026)",
+    "globalId": "d9f8c7e6-5a4b-4c3d-9e2f-1a0b5c6d7e8f",
+    "gsipk": "policy::reservation",
+    "gsisk": "true",
+    "isLatest": true,
+    "lastUpdated": "2026-02-25T10:00:00Z",
+    "pk": "policy::reservation::3",
+    "policyId": "3",
+    "policyIdVersion": 1,
+    "policyType": "reservation",
+    "productDateRules": {
+      "isDiscoverable": true,
+      "isReservable": true,
+      "maxDailyInventory": 4,
+      "minDailyInventory": 1,
+      "temporalAnchors": [
+        {
+          "fixedDateTime": "2026-01-01",
+          "id": "discoveryWindowOpen",
+          "label": "Discovery Window Open",
+          "timeOfDay": {
+            "hour": 7
+          }
+        },
+        {
+          "fixedDateTime": "2026-12-31T23:59:59-08:00",
+          "id": "discoveryWindowClose",
+          "label": "Discovery Window Close",
+          "timeOfDay": {
+            "hour": 17
+          }
+        },
+        {
+          "anchorRef": "productDate",
+          "id": "checkInTime",
+          "label": "Check-In Time",
+          "timeOfDay": {
+            "hour": 13
+          }
+        },
+        {
+          "anchorRef": "productDate",
+          "id": "checkOutTime",
+          "label": "Check-Out Time",
+          "timeOfDay": {
+            "hour": 17
+          }
+        },
+        {
+          "anchorRef": "productDate",
+          "duration": {
+            "days": 1,
+            "direction": "after"
+          },
+          "id": "noShowTime",
+          "label": "No-Show Time",
+          "timeOfDay": {
+            "hour": 17
+          }
+        }
+      ],
+      "temporalWindows": [
+        {
+          "close": {
+            "anchorRef": "discoveryWindowClose",
+            "keepInputTime": true
+          },
+          "id": "discoveryWindow",
+          "label": "Discovery Window",
+          "open": {
+            "anchorRef": "discoveryWindowOpen",
+            "keepInputTime": true
+          }
+        },
+        {
+          "close": {
+            "anchorRef": "productDate",
+            "timeOfDay": {
+              "hour": 17
+            }
+          },
+          "id": "reservationWindow",
+          "label": "Reservation Window",
+          "open": {
+            "anchorRef": "productDate",
+            "duration": {
+              "days": 2,
+              "direction": "before"
+            },
+            "timeOfDay": {
+              "hour": 7
+            }
+          }
+        }
+      ]
+    },
+    "productRules": {
+      "availabilityEstimationPattern": {
+        "cadence": {
+          "id": "5min",
+          "label": "Every 5 minutes"
+        },
+        "estimationMode": "tiered",
+        "tiers": [
+          {
+            "id": "full",
+            "label": "Full",
+            "maxPercentage": 0
+          },
+          {
+            "id": "low",
+            "label": "Low",
+            "maxPercentage": 0.25
+          },
+          {
+            "id": "medium",
+            "label": "Medium",
+            "maxPercentage": 0.75
+          },
+          {
+            "id": "high",
+            "label": "High",
+            "maxPercentage": 1
+          }
+        ]
+      },
+      "holdDuration": {
+        "minutes": 15
+      },
+      "isDiscoverable": true,
+      "isReservable": true,
+      "maxTotalDays": 1,
+      "minTotalDays": 1,
+      "temporalWindows": [
+        {
+          "close": {
+            "anchorRef": "discoveryWindowEnd"
+          },
+          "id": "discoveryWindow",
+          "label": "Discovery Window",
+          "open": {
+            "anchorRef": "discoveryWindowStart"
+          }
+        }
+      ]
+    },
+    "reservationContext": {
+      "discoveryWindowEnd": "2026-12-31T23:59:59-08:00",
+      "discoveryWindowStart": "2026-01-01T07:00:00-08:00"
+    },
+    "schema": "policy",
+    "sk": "v1"
+  }
+]
