@@ -25,6 +25,7 @@ describe('PoliciesConstruct', () => {
       'PUT /policies/{policyType}/{policyId}': { auth: 'CUSTOM', handler: `${DIR}/PUT/admin.js` },
       'DELETE /policies/{policyType}/{policyId}': del,
       'DELETE /policies/{policyType}/{policyId}/{policyIdVersion}': del,
+      'POST /validate-policies': { auth: 'CUSTOM', handler: `${DIR}/validate/POST/admin.js` },
     });
   });
 
@@ -34,6 +35,10 @@ describe('PoliciesConstruct', () => {
         expect.arrayContaining(['dynamodb:PutItem', 'dynamodb:UpdateItem', 'dynamodb:Query']),
       );
     }
+  });
+
+  it('gives the validate handler no access to the reference table', () => {
+    expect(grants[`${DIR}/validate/POST/admin.js`]).toEqual([]);
   });
 
   it('fails fast without an authorizer', () => {

@@ -15,6 +15,9 @@ const defaults = {
     policiesDeleteFunction: {
       name: 'PoliciesDELETE',
     },
+    policiesValidateFunction: {
+      name: 'PoliciesValidatePOST',
+    },
   }
 };
 
@@ -40,11 +43,15 @@ class PoliciesConstruct extends LambdaConstruct {
     // Add /policies/{policyType}/{policyId}/{policyIdVersion} resource
     this.policiesPolicyTypeIdVersionResource = this.policiesPolicyTypeIdResource.addResource('{policyIdVersion}');
 
+    // Add /validate-policies resource
+    this.validatePoliciesResource = this.resolveApi().root.addResource('validate-policies');
+
     this.addCorsPreflightForResources([
       this.policiesResource,
       this.policiesTypeResource,
       this.policiesPolicyTypeIdResource,
       this.policiesPolicyTypeIdVersionResource,
+      this.validatePoliciesResource,
     ]);
 
     // Policies GET Lambda Function
@@ -140,6 +147,19 @@ class PoliciesConstruct extends LambdaConstruct {
       authorizer: this.resolveAuthorizer(),
     });
 
+    // Validation only reads the request body, so this function gets no table grant.
+    this.policiesValidateFunction = this.generateBasicLambdaFn(
+      scope,
+      'policiesValidateFunction',
+      'src/handlers/policies/validate/POST',
+      handlerName,
+    );
+
+    // POST /validate-policies
+    this.validatePoliciesResource.addMethod('POST', new apigw.LambdaIntegration(this.policiesValidateFunction), {
+      authorizationType: apigw.AuthorizationType.CUSTOM,
+      authorizer: this.resolveAuthorizer(),
+    });
   }
 }
 
