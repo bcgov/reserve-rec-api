@@ -150,6 +150,58 @@ describe('settings in the synthesized dev templates', () => {
       && resource.Properties.AuthorizationType === 'NONE'
       && JSON.stringify(resource.Properties.Integration).includes(functionIds.confirm)
     ))).toBe(true);
+
+    // The status check is read-only and public, like confirm
+    const [statusId, statusFn] = Object.entries(migrationTemplate.Resources).find(([, resource]) => (
+      resource.Type === 'AWS::Lambda::Function'
+      && String(resource.Properties.FunctionName).endsWith('-MigrateStatusPOST')
+    )) || [];
+    expect(statusFn).toBeDefined();
+    expect(Object.values(migrationTemplate.Resources).some((resource) => (
+      resource.Type === 'AWS::ApiGateway::Method'
+      && resource.Properties.HttpMethod === 'POST'
+      && resource.Properties.AuthorizationType === 'NONE'
+      && JSON.stringify(resource.Properties.Integration).includes(statusId)
+    ))).toBe(true);
+    const statusActions = Object.values(migrationTemplate.Resources)
+      .filter((resource) => resource.Type === 'AWS::IAM::Policy'
+        && JSON.stringify(resource.Properties.Roles).includes(statusFn.Properties.Role['Fn::GetAtt'][0]))
+      .flatMap((resource) => resource.Properties.PolicyDocument.Statement.flatMap((statement) => [].concat(statement.Action)));
+    expect(statusActions.length).toBeGreaterThan(0);
+    expect(statusActions.every((action) => ['dynamodb:GetItem', 'dynamodb:Query'].includes(action)
+      || action.startsWith('logs:'))).toBe(true);
+  });
+
+  // Users must not set the migration state that POST /migrate/confirm and postAuthentication own
+  it('lets public users write their profile attributes but not the custom:migration* state', () => {
+    const clients = Object.values(templates).flatMap((tmpl) => Object.values(tmpl.Resources || {}))
+      .filter((r) => r.Type === 'AWS::Cognito::UserPoolClient'
+        && JSON.stringify(r.Properties.ClientName || '').includes('PublicUserPoolClient'));
+    expect(clients).toHaveLength(1);
+    const write = clients[0].Properties.WriteAttributes;
+
+    expect(write.filter((name) => name.startsWith('custom:migration'))).toEqual([]);
+    // Attributes the public apps save, and the attributes the BCSC provider maps
+    expect(write).toEqual(expect.arrayContaining([
+      'custom:city', 'custom:country', 'custom:licensePlate', 'custom:mobilePhone', 'custom:postalCode',
+      'custom:province', 'custom:pwUpdate', 'custom:secondaryNumber', 'custom:streetAddress',
+      'custom:unitNumber', 'custom:vehicleRegLocale',
+      'email', 'given_name', 'family_name', 'address', 'phone_number',
+    ]));
+    // Cognito refuses these in a client write list ("Invalid write attributes specified")
+    expect(write).not.toContain('email_verified');
+    expect(write).not.toContain('phone_number_verified');
+  });
+
+  it('refuses a client write list that names a migration attribute', () => {
+    const { publicClientWriteAttributes } = require('../lib/public-identity-stack/public-identity-stack');
+
+    expect(() => publicClientWriteAttributes(['city', 'custom:migrationPending'])).toThrow(/migrationPending/);
+    expect(() => publicClientWriteAttributes(undefined)).toThrow(/must be a list/);
+    const attributes = publicClientWriteAttributes(['custom:city', 'city']).attributes();
+    expect(attributes).toEqual(expect.arrayContaining(['custom:city', 'email']));
+    expect(attributes).not.toContain('email_verified');
+    expect(attributes).not.toContain('phone_number_verified');
   });
 
   describe('payment functions', () => {
