@@ -246,6 +246,19 @@ describe("processTokenTransaction through the payment lock and TRANSACTION confi
     expect(completeBooking.mock.calls[0][2]).not.toHaveProperty("token");
   });
 
+  it("passes the party, non-residents and alternate occupant through to the completion", async () => {
+    axios.post.mockResolvedValue({ data: worldlineResponse() });
+    const occupantDetails = {
+      partyInformation: { adult: 2, youth: 1 },
+      nonResidents: { adult: 1 },
+      alternateOccupant: { firstName: "Sam", lastName: "Hiker", contactInfo: { email: "sam@example.invalid" } },
+    };
+
+    await processTokenTransaction({ ...body, ...occupantDetails }, "user-1", null);
+
+    expect(completeBooking.mock.calls[0][2]).toMatchObject(occupantDetails);
+  });
+
   it("charges the amount from the booking, not the request, with a timeout below the Lambda's", async () => {
     axios.post.mockResolvedValue({ data: worldlineResponse() });
 

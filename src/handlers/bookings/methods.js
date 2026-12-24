@@ -12,7 +12,7 @@ const {
   USERID_PROPERTY_NAME,
 } = require("/opt/dynamodb");
 const { snsPublishCommand, snsPublishSend } = require("/opt/sns");
-const { Exception, logger } = require("/opt/base");
+const { Exception, logger, calculatePartySize } = require("/opt/base");
 const { genericRefusal, refused } = require("./refusals");
 const { validateBookingDates } = require("./dates");
 const { sendConfirmationEmail, sendCancellationEmail } = require("../../../lib/handlers/emailDispatch/utils");
@@ -38,6 +38,7 @@ const { fetchProductDates } = require("../productDates/methods");
 const { getProductById } = require("../products/methods");
 const { DateTime } = require("luxon");
 const { BOOKING_PUT_CONFIG, BOOKINGDATES_PUT_CONFIG, BOOKING_UPDATE_CONFIG, BOOKINGHOLD_PUT_CONFIG } = require("./configs");
+const { rulesFns } = require("../../common/validation-rules");
 const { unmarshall } = require("@aws-sdk/util-dynamodb");
 const { getUserInfoByUserName, getUserInfoBySub } = require("../users/methods");
 const { HOLD_RELEASED_BY_SYSTEM, activeHoldLimits, evaluateHoldLimits, holdHistoryMs, holdLimitRefusal } = require("./hold-limits");
@@ -1738,6 +1739,7 @@ async function completeBooking(bookingId, sessionId, props, { sub, username, pay
         }))
         : [];
       updatedBookingItem.equipmentInformation = sanitizeString(props?.equipmentInformation, 1000);
+      Object.assign(updatedBookingItem, occupantDetailsFromProps(booking, props));
     }
 
     // Add waiver data if the facility requires it
@@ -1900,7 +1902,11 @@ async function generateEmailParams(booking) {
     const activityTypeLabel = ACTIVITY_TYPE_LABELS[booking.activityType]
       || (booking.activityType ? booking.activityType.charAt(0).toUpperCase() + booking.activityType.slice(1) : 'Pass');
 
+    // The permit is issued to the person the booking is for, who may not be the account holder.
+    const occupant = booking.alternateOccupant?.firstName ? booking.alternateOccupant : booking.namedOccupant;
+
     const emailParams = {
+      alternateOccupantEmail: booking.alternateOccupant?.contactInfo?.email || null,
       booking: {
         bookingId: booking.bookingId,
         displayName: booking.displayName,
@@ -1916,8 +1922,8 @@ async function generateEmailParams(booking) {
         namedOccupant: booking.namedOccupant || {},
       },
       customer: {
-        firstName: booking.namedOccupant?.firstName || '',
-        lastName: booking.namedOccupant?.lastName || '',
+        firstName: occupant?.firstName || '',
+        lastName: occupant?.lastName || '',
         licensePlate: booking.vehicleInformation?.[0]?.licensePlate || '',
         licensePlateRegion: booking.vehicleInformation?.[0]?.licensePlateRegistrationRegion || '',
       },
@@ -1982,6 +1988,95 @@ function validateBookingCompletion(booking, sessionId, props) {
     });
     throw error;
   }
+}
+
+const PARTY_KEYS = ['adult', 'senior', 'youth', 'child'];
+const NON_RESIDENT_KEYS = ['adult', 'youth', 'child'];
+const MAX_PARTY_SIZE = 10;
+// [field, max length, required]; the caps match namedOccupant's.
+const ALTERNATE_CONTACT_FIELDS = [
+  ['email', 254, true],
+  ['mobilePhone', 20, true],
+  ['homePhone', 20, false],
+  ['streetAddress', 200, true],
+  ['unitNumber', 20, false],
+  ['city', 100, true],
+  ['postalCode', 20, true],
+  ['province', 50, true],
+  ['country', 50, true],
+];
+const rf = new rulesFns();
+
+/**
+ * Validates the party, non-resident and alternate occupant details sent with an
+ * authenticated completion and returns the booking fields to write. All three
+ * are optional; an omitted or null alternateOccupant removes the stored one.
+ * @throws {Exception} 400 'invalid' refusal, which leaves the hold for the caller to fix and retry
+ */
+function occupantDetailsFromProps(booking, props) {
+  const invalid = (message) => refused('invalid', `${message} (BookingID: ${booking.bookingId})`);
+  const isObject = (value) => typeof value === 'object' && !Array.isArray(value);
+  const details = {};
+
+  const party = props?.partyInformation;
+  if (party != null) {
+    if (!isObject(party)) throw invalid('partyInformation must be an object');
+    const counts = {};
+    for (const key of PARTY_KEYS) {
+      const count = party[key] ?? 0;
+      if (!Number.isInteger(count) || count < 0) throw invalid(`partyInformation.${key} must be a whole number of 0 or more`);
+      counts[key] = count;
+    }
+    const total = calculatePartySize(counts);
+    if (total < 1 || total > MAX_PARTY_SIZE) throw invalid(`Party size must be between 1 and ${MAX_PARTY_SIZE}`);
+    details.partyContext = counts;
+  }
+
+  const nonResidents = props?.nonResidents;
+  if (nonResidents != null) {
+    if (!isObject(nonResidents)) throw invalid('nonResidents must be an object');
+    const partyCounts = details.partyContext ?? booking.partyContext ?? {};
+    const counts = {};
+    for (const key of NON_RESIDENT_KEYS) {
+      const count = nonResidents[key] ?? 0;
+      const max = partyCounts[key] || 0;
+      if (!Number.isInteger(count) || count < 0 || count > max) {
+        throw invalid(`nonResidents.${key} must be a whole number from 0 to the party's ${key} count (${max})`);
+      }
+      counts[key] = count;
+    }
+    details.nonResidents = counts;
+  }
+
+  const alternate = props?.alternateOccupant;
+  if (alternate == null) {
+    details.alternateOccupant = { action: 'remove' };
+    return details;
+  }
+  if (!isObject(alternate)) throw invalid('alternateOccupant must be an object');
+  const field = (value, name, max, required) => {
+    const text = typeof value === 'string' ? sanitizeString(value, Infinity) : '';
+    if ((required && !text) || text.length > max) {
+      throw invalid(`alternateOccupant ${name} must be ${required ? 1 : 0} to ${max} characters`);
+    }
+    return text;
+  };
+  const contactInfo = {};
+  for (const [name, max, required] of ALTERNATE_CONTACT_FIELDS) {
+    const text = field(alternate.contactInfo?.[name], name, max, required);
+    if (text) contactInfo[name] = text;
+  }
+  try {
+    rf.expectEmailFormat(contactInfo.email);
+  } catch {
+    throw invalid('alternateOccupant email must be a valid email address');
+  }
+  details.alternateOccupant = {
+    firstName: field(alternate.firstName, 'firstName', 100, true),
+    lastName: field(alternate.lastName, 'lastName', 100, true),
+    contactInfo,
+  };
+  return details;
 }
 
 async function cancelBooking(bookingId, userId, reason = null) {
@@ -3076,6 +3171,8 @@ async function sendBookingConfirmationEmail(emailParams, sub, identity = null) {
       messageId: result.messageId
     });
 
+    await sendAlternateOccupantConfirmation(emailParams, accountEmail);
+
     return result;
 
   } catch (error) {
@@ -3094,6 +3191,36 @@ async function sendBookingConfirmationEmail(emailParams, sub, identity = null) {
     });
     // Don't throw - email failure shouldn't break the booking flow
     return null;
+  }
+}
+
+/**
+ * Sends a copy of the confirmation to the person the booking is for, when that
+ * is someone other than the account holder. Their address was entered by the
+ * account holder and is not verified, so the copy leaves out the account links.
+ */
+async function sendAlternateOccupantConfirmation(emailParams, accountEmail) {
+  const email = emailParams.alternateOccupantEmail;
+  if (!email || email.toLowerCase() === accountEmail.toLowerCase()) return;
+  const bookingId = emailParams.booking.bookingId;
+  try {
+    const result = await sendConfirmationEmail({
+      email,
+      bookingData: { ...emailParams.booking, accountBookingUrl: null, cancellationUrl: null },
+      customerData: { ...emailParams.customer, email },
+      locationData: emailParams.location,
+      brandingData: emailParams.branding,
+      locale: 'en'
+    });
+    logger.info('Alternate occupant confirmation email queued successfully', { bookingId, messageId: result.messageId });
+  } catch (error) {
+    logger.error('event=confirmation_email_unsent', {
+      bookingId,
+      recipient: 'alternateOccupant',
+      transient: error?.code === 503,
+      error: error.message,
+      validationErrors: error?.data?.errors || error?.errors,
+    });
   }
 }
 
