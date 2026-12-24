@@ -69,6 +69,8 @@ exports.handler = async (event, context) => {
     if (activityType && activityId) {
       const fetchFacilities = queryParams?.fetchFacilities === 'true';
       res = await getActivityByActivityId(collectionId, activityType, activityId, fetchFacilities, queryParams?.fetchGeozone || null);
+      // A draft opened by ID is treated as not found, like a soft-deleted one.
+      if (res?.isVisible === false) res = null;
       if (fetchFacilities && res?.facilities) {
         const visible = res.facilities.filter((facility) => facility.isVisible !== false);
         res.facilities = filterByRole(visible, 'default', ROLE_BASED_FILTERS);
@@ -88,7 +90,7 @@ exports.handler = async (event, context) => {
       res = await getActivitiesByCollectionId(collectionId, filters, event?.queryStringParameters || null, true);
     }
 
-    return sendResponse(200, res, 'Success', null, context);
+    return sendResponse(200, filterByRole(res, 'default', ROLE_BASED_FILTERS), 'Success', null, context);
   } catch (error) {
     return sendResponse(
       Number(error?.code) || 400,

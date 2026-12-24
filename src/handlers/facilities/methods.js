@@ -522,6 +522,10 @@ async function fetchFacilities(
   }
 
   // Filter each record's fields by the caller's role (strips adminNotes etc.).
+  // filterByRole only reads the top level, so the attached records need their own pass.
+  for (const field of ["activities", "geozones"]) {
+    if (res?.[field]) res[field] = filterByRole(res[field], role, ROLE_BASED_FILTERS);
+  }
   return filterByRole(res, role, ROLE_BASED_FILTERS);
 }
 

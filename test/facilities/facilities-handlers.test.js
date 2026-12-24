@@ -75,6 +75,32 @@ describe('GET /facilities/{collectionId}/{facilityType}/{facilityId}', () => {
     expect(parse(res).data).toEqual({ displayName: 'Lot A', creationDate: '2026-01-01', lastUpdated: '2026-02-01', version: 3 });
   });
 
+  describe('fields of attached activities and geozones', () => {
+    const attached = { displayName: 'Attached', adminNotes: 'n', version: 3 };
+    const read = async (handler, permissions) => {
+      const res = await handler(event({
+        permissions, pathParameters: single, queryStringParameters: { fetchActivities: 'true', fetchGeozones: 'true' },
+      }));
+      const { activities, geozones } = parse(res).data;
+      return { activities, geozones };
+    };
+
+    beforeEach(() => {
+      getOne.mockResolvedValue({ ...STORED });
+      runQuery.mockResolvedValue({ items: [{ pk2: `activity::${COL}`, sk2: 'dayuse::1' }] });
+      getRelationshipsByGsipk.mockResolvedValue({ items: [{ pk1: `geozone::${COL}`, sk1: '1' }] });
+      batchGetData.mockImplementation(async () => [{ ...attached }]);
+    });
+
+    it.each([
+      ['admin and audit fields for public callers', publicGet, undefined, { displayName: 'Attached' }],
+      ['only adminNotes for staff', adminGet, STAFF, { displayName: 'Attached', version: 3 }],
+      ['nothing for superadmins', adminGet, SUPERADMIN, attached],
+    ])('strips %s', async (_label, handler, permissions, expected) => {
+      expect(await read(handler, permissions)).toEqual({ activities: [expected], geozones: [expected] });
+    });
+  });
+
   it('returns everything to superadmins', async () => {
     getOne.mockResolvedValue({ ...STORED });
     const res = await adminGet(event({ permissions: SUPERADMIN, pathParameters: single }));
