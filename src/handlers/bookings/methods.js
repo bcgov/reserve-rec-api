@@ -452,6 +452,8 @@ async function getBookingsByUserId(userId, props) {
       props?.limit || null,
       props?.lastEvaluatedKey || null
     );
+    // A caller that filters the rows first enriches only what it keeps.
+    if (props?.skipGeozones) return result;
     // Enrichment returns the same result object, so the cursor survives.
     return await getGeoZoneForBooking(result);
   } catch (error) {

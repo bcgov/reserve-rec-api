@@ -437,6 +437,26 @@ describe("Bookings Admin Search POST handler", () => {
     );
   });
 
+  it("collapses to one hit per customer when distinctCustomers is set", async () => {
+    const { OSQuery } = require("/opt/opensearch");
+    requireAdminEntry.mockReturnValue({ role: "parkStaff", facilities: ["bcparks_7::dayuse::1"], permissions: {} });
+
+    await handler({ body: JSON.stringify({ text: "smith", distinctCustomers: true }) }, {});
+
+    expect(OSQuery).toHaveBeenCalledWith("test-index", expect.objectContaining({ collapseField: "userId.keyword" }));
+    // Collapsing happens after the scope filter, so only customers with an in-scope booking come back
+    expect(mockQuery.bool.filter).toContainEqual({ terms: { facilityKeys: ["bcparks_7::dayuse::1"] } });
+  });
+
+  it("does not collapse when distinctCustomers is the string \"false\" (#743 review)", async () => {
+    const { OSQuery } = require("/opt/opensearch");
+    requireAdminEntry.mockReturnValue({ role: "parkStaff", facilities: ["bcparks_7::dayuse::1"], permissions: {} });
+
+    await handler({ body: JSON.stringify({ text: "smith", distinctCustomers: "false" }) }, {});
+
+    expect(OSQuery).toHaveBeenCalledWith("test-index", expect.objectContaining({ collapseField: null }));
+  });
+
   it("does not collapse results when no userIds are supplied", async () => {
     const { OSQuery } = require("/opt/opensearch");
     const event = {
