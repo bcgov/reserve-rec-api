@@ -505,6 +505,10 @@ async function fetchFacilities(
     );
     // A draft opened by URL is treated as not found, like a soft-deleted one.
     if (onlyVisible && res?.isVisible === false) res = null;
+    // The same goes for the draft activities attached to it.
+    if (onlyVisible && res?.activities) {
+      res.activities = res.activities.filter((activity) => activity?.isVisible !== false);
+    }
   }
 
   if (facilityType && !facilityId) {
