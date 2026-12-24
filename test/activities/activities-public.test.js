@@ -106,6 +106,32 @@ describe('GET /activities/{collectionId} (public) waiting room status', () => {
   });
 });
 
+describe('GET /activities/{collectionId} (public) what the public can see', () => {
+  const STORED = { displayName: 'Joffre Lakes', adminNotes: 'n', version: 3, lastUpdated: 't', creationDate: 'c' };
+
+  it('strips admin-only fields from a single activity', async () => {
+    getOne.mockResolvedValue({ ...STORED, isVisible: true });
+    const res = await get({ activityType: 'dayuse', activityId: '4' });
+    expect(parse(res).data).toEqual({ displayName: 'Joffre Lakes', isVisible: true });
+  });
+
+  it.each([
+    ['of a type', { activityType: 'dayuse' }],
+    ['across the collection', undefined],
+  ])('strips admin-only fields from the list %s', async (_label, query) => {
+    runQuery.mockResolvedValue({ items: [{ ...STORED }], lastEvaluatedKey: 'k' });
+    const res = await get(query);
+    expect(parse(res).data).toEqual({ items: [{ displayName: 'Joffre Lakes' }], lastEvaluatedKey: 'k' });
+  });
+
+  it('treats a draft activity as not found', async () => {
+    getOne.mockResolvedValue({ ...STORED, isVisible: false });
+    const res = await get({ activityType: 'dayuse', activityId: '4' });
+    expect(res.statusCode).toBe(200);
+    expect(parse(res).data).toEqual({});
+  });
+});
+
 describe('GET /activities/{collectionId} (public) fetchFacilities', () => {
   const fac = (sk, extra) => ({ pk: `facility::${COL}`, sk, displayName: sk, ...extra });
 
