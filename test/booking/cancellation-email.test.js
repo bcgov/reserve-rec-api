@@ -209,6 +209,49 @@ describe("sendBookingConfirmationEmail", () => {
     expect(result).toBeNull();
   });
 
+  it("sends a copy without the account links to the person the booking is for", async () => {
+    const params = { ...baseEmailParams, alternateOccupantEmail: "sam@example.invalid" };
+
+    await sendBookingConfirmationEmail(params, SUB, { email: "jane@example.com", emailVerified: true });
+
+    expect(sendConfirmationEmail).toHaveBeenCalledTimes(2);
+    expect(sendConfirmationEmail).toHaveBeenNthCalledWith(1, expect.objectContaining({ email: "jane@example.com" }));
+    expect(sendConfirmationEmail).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      email: "sam@example.invalid",
+      customerData: expect.objectContaining({ email: "sam@example.invalid" }),
+      bookingData: expect.objectContaining({ accountBookingUrl: null, cancellationUrl: null }),
+    }));
+  });
+
+  it("sends one email when the other person's address is the account holder's", async () => {
+    const params = { ...baseEmailParams, alternateOccupantEmail: "Jane@Example.com" };
+
+    await sendBookingConfirmationEmail(params, SUB, { email: "jane@example.com", emailVerified: true });
+
+    expect(sendConfirmationEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends no copy when the account holder's email is skipped", async () => {
+    const params = { ...baseEmailParams, alternateOccupantEmail: "sam@example.invalid" };
+
+    await sendBookingConfirmationEmail(params, SUB, { email: "jane@example.com", emailVerified: false });
+
+    expect(sendConfirmationEmail).not.toHaveBeenCalled();
+  });
+
+  it("keeps the account holder's result when the copy fails", async () => {
+    sendConfirmationEmail.mockResolvedValueOnce({ messageId: "msg-2" }).mockRejectedValueOnce(new Error("Invalid email payload"));
+    const params = { ...baseEmailParams, alternateOccupantEmail: "sam@example.invalid" };
+
+    const result = await sendBookingConfirmationEmail(params, SUB, { email: "jane@example.com", emailVerified: true });
+
+    expect(result).toEqual({ messageId: "msg-2" });
+    expect(logger.error).toHaveBeenCalledWith(
+      "event=confirmation_email_unsent",
+      expect.objectContaining({ bookingId: "BK-1", recipient: "alternateOccupant" })
+    );
+  });
+
   it("counts a failed enqueue as unsent but not transient", async () => {
     sendConfirmationEmail.mockRejectedValue(new Error("Invalid email payload"));
 
