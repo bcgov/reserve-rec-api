@@ -49,8 +49,8 @@ jest.mock('/opt/dynamodb', () => {
 });
 
 process.env.ADMIN_REALTIME_TABLE_NAME = 'AdminRealtimeTable';
-process.env.WEBSOCKET_MANAGEMENT_ENDPOINT = 'https://abc.execute-api.ca-central-1.amazonaws.com/ws';
-process.env.REALTIME_SOURCES = JSON.stringify({ TxTable: 'transactional' });
+process.env.ADMIN_REALTIME_MANAGEMENT_ENDPOINT = 'https://abc.execute-api.ca-central-1.amazonaws.com/ws';
+process.env.REALTIME_SOURCES = JSON.stringify({ TxTable: 'transactional', WrTable: 'waitingRoom' });
 const streamArn = (table) => `arn:aws:dynamodb:ca-central-1:123456789012:table/${table}/stream/2026-10-01T00:00:00.000`;
 
 const { marshall } = require('@aws-sdk/util-dynamodb');
@@ -122,7 +122,7 @@ describe('publisher', () => {
       at: 1760000000000,
       data: { givenName: 'Ada', familyName: 'L', email: 'ada@example.com', mobilePhone: '+12505550100', createdAt: user.createdAt },
     });
-    expect(ApiGatewayManagementApiClient).toHaveBeenCalledWith({ endpoint: process.env.WEBSOCKET_MANAGEMENT_ENDPOINT });
+    expect(ApiGatewayManagementApiClient).toHaveBeenCalledWith({ endpoint: process.env.ADMIN_REALTIME_MANAGEMENT_ENDPOINT });
     expect(logger.info).toHaveBeenCalledWith('event=realtime_message_sent', expect.objectContaining({ connectionId: 'super', type: 'created' }));
   });
 
@@ -254,6 +254,67 @@ describe('publisher', () => {
     await handler({ Records: [record('INSERT', user), record('MODIFY', completed, held, '2')] });
     const logged = JSON.stringify([logger.info, logger.warn, logger.error, logger.debug].map((fn) => fn.mock.calls));
     expect(logged).not.toMatch(/ada@example\.com|Ada|2505550100/);
+  });
+});
+
+describe('publisher waitingRoom counts', () => {
+  const queueA = 'QUEUE#bcparks_1#dayuse#1#2026-12-20';
+  const queueB = 'QUEUE#bcparks_2#dayuse#1#2026-12-20';
+  const meta = (pk, totalEntries) => ({ pk, sk: 'META', queueStatus: 'releasing', totalEntries, admittedCount: 1 });
+  const metaRecord = (pk, totalEntries, seq) => ({
+    ...record('MODIFY', meta(pk, totalEntries), meta(pk, totalEntries - 1), seq),
+    eventSourceARN: streamArn('WrTable'),
+  });
+  const counts = () => posts().map((p) => JSON.parse(p.Data)).filter((m) => m.topic === 'waitingRoom');
+  const waitingRoomReads = () => dynamodb.runQuery.mock.calls.filter(([q]) => q.ExpressionAttributeValues[':pk'].S === 'TOPIC#waitingRoom');
+
+  beforeEach(() => {
+    mockAdminRows.set('TOPIC#waitingRoom|CONN#super', { pk: 'TOPIC#waitingRoom', sk: 'CONN#super', connectionId: 'super' });
+  });
+
+  it('sends one message per queue per batch, with the last values, and leaves customers per record', async () => {
+    const res = await handler({ Records: [
+      metaRecord(queueA, 1, '1'), metaRecord(queueB, 1, '2'), record('INSERT', user, undefined, '3'),
+      metaRecord(queueA, 2, '4'), metaRecord(queueA, 3, '5'),
+    ] });
+    expect(res).toEqual({ batchItemFailures: [] });
+    expect(counts()).toEqual([
+      { v: 1, topic: 'waitingRoom', type: 'counts', id: queueA, at: 1760000000000, data: { offering: 'dayuse', queueStatus: 'releasing', totalEntries: 3, admittedCount: 1, abandonedCount: 0 } },
+      { v: 1, topic: 'waitingRoom', type: 'counts', id: queueB, at: 1760000000000, data: { offering: 'dayuse', queueStatus: 'releasing', totalEntries: 1, admittedCount: 1, abandonedCount: 0 } },
+    ]);
+    expect(waitingRoomReads()).toHaveLength(1);
+    expect(posts().filter((p) => JSON.parse(p.Data).topic === 'customers')).toHaveLength(1);
+  });
+
+  it('retries from the first record behind a queue message that failed, after sending the others', async () => {
+    dynamodb.batchGetData
+      .mockImplementationOnce(dynamodb.batchGetData.getMockImplementation())
+      .mockRejectedValueOnce(new Error('throttled'));
+    const res = await handler({ Records: [metaRecord(queueB, 1, '1'), metaRecord(queueA, 1, '2'), metaRecord(queueA, 2, '3')] });
+    expect(res).toEqual({ batchItemFailures: [{ itemIdentifier: '2' }] });
+    expect(counts().map((m) => m.id)).toEqual([queueB]);
+    expect(logger.error).toHaveBeenCalledWith('event=realtime_publish_failed', expect.objectContaining({ sequenceNumber: '2' }));
+  });
+
+  it('retries every queue when the subscriber read fails', async () => {
+    dynamodb.runQuery.mockRejectedValueOnce(new Error('throttled'));
+    const res = await handler({ Records: [metaRecord(queueB, 1, '1'), metaRecord(queueA, 1, '2')] });
+    expect(res).toEqual({ batchItemFailures: [{ itemIdentifier: '1' }] });
+    expect(counts()).toEqual([]);
+  });
+
+  it('sends what the records before a failed one changed, and retries from the failed one', async () => {
+    dynamodb.getOne.mockRejectedValueOnce(new Error('throttled'));
+    const res = await handler({ Records: [metaRecord(queueA, 1, '1'), record('MODIFY', completed, held, '2'), metaRecord(queueA, 2, '3')] });
+    expect(res).toEqual({ batchItemFailures: [{ itemIdentifier: '2' }] });
+    expect(counts().map((m) => m.data.totalEntries)).toEqual([1]);
+  });
+
+  it('sends nothing for a META change that moved no count', async () => {
+    const touched = { ...metaRecord(queueA, 1, '1') };
+    touched.dynamodb = { ...touched.dynamodb, OldImage: touched.dynamodb.NewImage };
+    await expect(handler({ Records: [touched] })).resolves.toEqual({ batchItemFailures: [] });
+    expect(mockPost).not.toHaveBeenCalled();
   });
 });
 

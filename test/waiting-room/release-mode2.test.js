@@ -48,6 +48,19 @@ describe('WaitingRoom admin RELEASE-MODE2', () => {
     });
   });
 
+  it("releases the asked offering's queue, day use's when none is asked", async () => {
+    mockLambdaSend.mockResolvedValue(lambdaReply({ admitted: 1 }));
+    await handler({ ...SUPERADMIN, body: JSON.stringify({ offering: 'backcountry' }) });
+    await handler(SUPERADMIN);
+    expect(getActiveMode2QueueId.mock.calls).toEqual([['backcountry'], ['dayuse']]);
+  });
+
+  it('refuses an unknown offering with 400 without invoking', async () => {
+    const res = await handler({ ...SUPERADMIN, body: JSON.stringify({ offering: 'all' }) });
+    expect(res.statusCode).toBe(400);
+    expect(mockLambdaSend).not.toHaveBeenCalled();
+  });
+
   it('reports zero admitted when the release Lambda omits a count', async () => {
     mockLambdaSend.mockResolvedValue(lambdaReply({ result: 'nothing-to-release' }));
     const res = await handler(SUPERADMIN);

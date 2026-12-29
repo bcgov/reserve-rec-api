@@ -13,7 +13,7 @@ const tableName = () => process.env.ADMIN_REALTIME_TABLE_NAME;
 
 let managementClient;
 function getManagementClient() {
-  managementClient ??= new ApiGatewayManagementApiClient({ endpoint: process.env.WEBSOCKET_MANAGEMENT_ENDPOINT });
+  managementClient ??= new ApiGatewayManagementApiClient({ endpoint: process.env.ADMIN_REALTIME_MANAGEMENT_ENDPOINT });
   return managementClient;
 }
 

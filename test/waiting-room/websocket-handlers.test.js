@@ -86,6 +86,7 @@ describe('WebSocket $connect handler', () => {
       'QUEUE#golden-ears#camping#standard#2025-06-15',
       'user-sub-456',
       'conn-abc123',
+      null,
     );
     expect(db.putConnectionRecord).toHaveBeenCalledWith(
       'conn-abc123',
@@ -200,8 +201,19 @@ describe('WebSocket $disconnect handler', () => {
     expect(db.setDisconnectedAt).toHaveBeenCalledWith(
       'QUEUE#golden-ears#camping#standard#2025-06-15',
       'user-sub-456',
+      'conn-abc123',
     );
     expect(db.deleteConnectionRecord).toHaveBeenCalledWith('conn-abc123');
+  });
+
+  it('still deletes the connection record when the entry has a newer connection', async () => {
+    db.getConnectionRecord.mockResolvedValue({ queueId: 'QUEUE#q', userId: 'user-sub-456' });
+    db.setDisconnectedAt.mockResolvedValue(false);
+    db.deleteConnectionRecord.mockResolvedValue();
+
+    const result = await disconnectHandler.handler(makeDisconnectEvent('conn-old'));
+    expect(result.statusCode).toBe(200);
+    expect(db.deleteConnectionRecord).toHaveBeenCalledWith('conn-old');
   });
 
   it('returns 200 if no connectionId in event (graceful)', async () => {

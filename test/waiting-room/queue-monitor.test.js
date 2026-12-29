@@ -138,7 +138,7 @@ describe('WaitingRoom QUEUE MONITOR handler', () => {
       );
       const result = await handler({}, {});
       expect(db.restoreActiveMode2QueueId).toHaveBeenCalledWith('QUEUE#MODE2#global#1#2026-07-02');
-      expect(result.mode2PointerRestored).toBe('QUEUE#MODE2#global#1#2026-07-02');
+      expect(result.mode2PointerRestored).toEqual(['QUEUE#MODE2#global#1#2026-07-02']);
       expect(result.releaseInvokedCount).toBe(3);
     });
 
@@ -147,7 +147,18 @@ describe('WaitingRoom QUEUE MONITOR handler', () => {
       releasing({ pk: 'QUEUE#MODE2#global#1#2026-07-02', queueStatus: 'releasing' });
       const result = await handler({}, {});
       expect(db.restoreActiveMode2QueueId).not.toHaveBeenCalled();
-      expect(result.mode2PointerRestored).toBeNull();
+      expect(result.mode2PointerRestored).toEqual([]);
+    });
+
+    it("restores each offering's pointer from its own queues only", async () => {
+      db.getActiveMode2QueueId.mockImplementation(async off => (off === 'dayuse' ? 'QUEUE#MODE2#global#1#2026-07-01' : null));
+      releasing(
+        { pk: 'QUEUE#MODE2#global#1#2026-07-02', queueStatus: 'releasing' },
+        { pk: 'QUEUE#MODE2#backcountry#1#2026-07-01', queueStatus: 'releasing' },
+      );
+      const result = await handler({}, {});
+      expect(db.restoreActiveMode2QueueId.mock.calls).toEqual([['QUEUE#MODE2#backcountry#1#2026-07-01']]);
+      expect(result.mode2PointerRestored).toEqual(['QUEUE#MODE2#backcountry#1#2026-07-01']);
     });
 
     it('does not read the pointer when no Mode 2 queue is releasing', async () => {

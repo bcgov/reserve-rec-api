@@ -30,6 +30,19 @@ describe('WaitingRoom GET mode2-status', () => {
     expect(data(await handler({ httpMethod: 'GET' }))).toEqual({ active: false });
   });
 
+  it("answers for the offering asked, day use when none is", async () => {
+    getActiveMode2Meta.mockImplementation(async off => (off === 'backcountry' ? { queueStatus: 'releasing' } : null));
+    expect(data(await handler({ httpMethod: 'GET', queryStringParameters: { offering: 'backcountry' } }))).toEqual({ active: true });
+    expect(data(await handler({ httpMethod: 'GET', queryStringParameters: null }))).toEqual({ active: false });
+    expect(getActiveMode2Meta.mock.calls).toEqual([['backcountry'], ['dayuse']]);
+  });
+
+  it('refuses an unknown offering with 400', async () => {
+    const res = await handler({ httpMethod: 'GET', queryStringParameters: { offering: 'camping' } });
+    expect(res.statusCode).toBe(400);
+    expect(getActiveMode2Meta).not.toHaveBeenCalled();
+  });
+
   it('returns 500 when the read fails', async () => {
     getActiveMode2Meta.mockRejectedValue(new Error('throttled'));
     expect((await handler({ httpMethod: 'GET' })).statusCode).toBe(500);

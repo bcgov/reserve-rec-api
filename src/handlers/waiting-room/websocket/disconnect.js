@@ -35,12 +35,14 @@ exports.handler = async (event) => {
     const { queueId, userId } = conn;
 
     // Record disconnect time — Cleanup Lambda will handle grace period
-    await setDisconnectedAt(queueId, userId);
+    const recorded = await setDisconnectedAt(queueId, userId, connectionId);
 
     // Remove the connection record
     await deleteConnectionRecord(connectionId);
 
-    logger.info(`WebSocket disconnected: ${connectionId} (${userId} in ${queueId})`);
+    logger.info(recorded
+      ? `WebSocket disconnected: ${connectionId} (${userId} in ${queueId})`
+      : `WebSocket disconnected: ${connectionId} (${userId} in ${queueId}), stale: the entry has a newer connection`);
     return { statusCode: 200 };
 
   } catch (err) {

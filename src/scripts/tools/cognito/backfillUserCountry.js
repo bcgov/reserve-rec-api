@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-// Set each user record's country to the one sign-in would store; dry run unless --apply.
-// Records only get it at sign-in, so users who have not signed in since need this.
+// Set each user record's country and province to the ones sign-in would store; dry run unless --apply.
+// Records only get them at sign-in, so users who have not signed in since need this.
+// Run after the Cognito migration (change-country-province-1024.js): this reads Cognito.
 const { CognitoIdentityProviderClient, ListUsersCommand } = require('@aws-sdk/client-cognito-identity-provider');
 const { DynamoDBClient, BatchGetItemCommand, UpdateItemCommand } = require('@aws-sdk/client-dynamodb');
-const { userCountry } = require('../../../../lib/handlers/cognitoTriggers/postConfirmation/userCountry');
+const { userCountry, userProvince } = require('../../../../lib/handlers/cognitoTriggers/postConfirmation/userCountry');
 
 const REGION = 'ca-central-1';
 const WRITE_CONCURRENCY = 25;
@@ -37,22 +38,25 @@ function parseArgs(argv) {
 
 const attr = (user, name) => user.Attributes?.find((a) => a.Name === name)?.Value;
 
-function cognitoCountry(user) {
+function cognitoLocation(user) {
   const attributes = Object.fromEntries((user.Attributes || []).map((a) => [a.Name, a.Value]));
   let address = {};
   try {
     address = JSON.parse(attributes.address || '{}');
   } catch {
-    // Unparseable address: fall back to custom:country alone, as the trigger does.
+    // Unparseable address: fall back to the custom attributes alone, as the trigger does.
   }
-  return userCountry(attributes, address);
+  return {
+    country: userCountry(attributes, address).trim(),
+    province: userProvince(attributes, address).trim(),
+  };
 }
 
-/** @returns {{sub: string, country: string}[]} users whose Cognito profile has a country */
-function planCountries(users) {
+/** @returns {{sub: string, country: string, province: string}[]} users whose Cognito profile has a country or province */
+function planLocations(users) {
   return users
-    .map((user) => ({ sub: attr(user, 'sub'), country: cognitoCountry(user).trim() }))
-    .filter((u) => u.sub && u.country);
+    .map((user) => ({ sub: attr(user, 'sub'), ...cognitoLocation(user) }))
+    .filter((u) => u.sub && (u.country || u.province));
 }
 
 async function listUsers(client, pool) {
@@ -66,17 +70,17 @@ async function listUsers(client, pool) {
   return users;
 }
 
-/** @returns {Promise<Map<string, string>>} sub to stored country ('' when unset), for subs that have a record */
-async function storedCountries(client, table, subs) {
+/** @returns {Promise<Map<string, {country: string, province: string}>>} sub to stored values ('' when unset), for subs that have a record */
+async function storedLocations(client, table, subs) {
   const stored = new Map();
   for (let i = 0; i < subs.length; i += BATCH_GET_SIZE) {
     let keys = subs.slice(i, i + BATCH_GET_SIZE).map((sub) => ({ pk: { S: 'user' }, sk: { S: sub } }));
     while (keys.length) {
       const res = await client.send(new BatchGetItemCommand({
-        RequestItems: { [table]: { Keys: keys, ProjectionExpression: 'sk, country' } },
+        RequestItems: { [table]: { Keys: keys, ProjectionExpression: 'sk, country, province' } },
       }));
       for (const item of res.Responses?.[table] || []) {
-        stored.set(item.sk.S, item.country?.S || '');
+        stored.set(item.sk.S, { country: item.country?.S || '', province: item.province?.S || '' });
       }
       keys = res.UnprocessedKeys?.[table]?.Keys || [];
     }
@@ -84,15 +88,23 @@ async function storedCountries(client, table, subs) {
   return stored;
 }
 
+/** The fields to write: only those Cognito has a value for that differ from the record. */
+function changedFields(user, current) {
+  return ['country', 'province'].filter((f) => user[f] && user[f] !== current[f]);
+}
+
 /** @returns {Promise<boolean>} false when the record already matches or vanished since it was read */
-async function writeCountry(client, table, { sub, country }) {
+async function writeLocation(client, table, user, fields) {
+  const names = { country: '#country', province: '#province' };
   try {
     await client.send(new UpdateItemCommand({
       TableName: table,
-      Key: { pk: { S: 'user' }, sk: { S: sub } },
-      UpdateExpression: 'SET country = :c',
-      ConditionExpression: 'attribute_exists(pk) AND (attribute_not_exists(country) OR country <> :c)',
-      ExpressionAttributeValues: { ':c': { S: country } },
+      Key: { pk: { S: 'user' }, sk: { S: user.sub } },
+      UpdateExpression: `SET ${fields.map((f) => `${names[f]} = :${f}`).join(', ')}`,
+      ConditionExpression: `attribute_exists(pk) AND (${fields
+        .map((f) => `attribute_not_exists(${names[f]}) OR ${names[f]} <> :${f}`).join(' OR ')})`,
+      ExpressionAttributeNames: Object.fromEntries(fields.map((f) => [names[f], f])),
+      ExpressionAttributeValues: Object.fromEntries(fields.map((f) => [`:${f}`, { S: user[f] }])),
     }));
     return true;
   } catch (err) {
@@ -104,34 +116,41 @@ async function writeCountry(client, table, { sub, country }) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const users = await listUsers(new CognitoIdentityProviderClient({ region: REGION }), opts.pool);
-  const planned = planCountries(users);
+  const planned = planLocations(users);
   const client = new DynamoDBClient({ region: REGION });
-  const stored = await storedCountries(client, opts.table, planned.map((u) => u.sub));
-  const todo = planned.filter((u) => stored.has(u.sub) && stored.get(u.sub) !== u.country);
+  const stored = await storedLocations(client, opts.table, planned.map((u) => u.sub));
+  const todo = planned
+    .filter((u) => stored.has(u.sub))
+    .map((u) => ({ user: u, current: stored.get(u.sub), fields: changedFields(u, stored.get(u.sub)) }))
+    .filter((t) => t.fields.length);
 
   const changes = {};
-  for (const u of todo) {
-    const key = `${stored.get(u.sub) || '(none)'} -> ${u.country}`;
-    changes[key] = (changes[key] || 0) + 1;
+  for (const { user, current, fields } of todo) {
+    for (const f of fields) {
+      const key = `${f}: ${current[f] || '(none)'} -> ${user[f]}`;
+      changes[key] = (changes[key] || 0) + 1;
+    }
   }
-  console.error(`${users.length} Cognito users, ${planned.length} with a country, ${todo.length} records to update`);
+  console.error(`${users.length} Cognito users, ${planned.length} with a country or province, ${todo.length} records to update`);
   for (const [change, n] of Object.entries(changes).sort((a, b) => b[1] - a[1])) console.error(`  ${n}\t${change}`);
 
   if (!opts.apply) {
-    console.error(`dry run: would set country on ${todo.length} records in ${opts.table}; pass --apply to write`);
+    console.error(`dry run: would update ${todo.length} records in ${opts.table}; pass --apply to write`);
     return;
   }
 
   let written = 0;
   for (let i = 0; i < todo.length; i += WRITE_CONCURRENCY) {
-    const results = await Promise.all(todo.slice(i, i + WRITE_CONCURRENCY).map((u) => writeCountry(client, opts.table, u)));
+    const results = await Promise.all(
+      todo.slice(i, i + WRITE_CONCURRENCY).map((t) => writeLocation(client, opts.table, t.user, t.fields))
+    );
     written += results.filter(Boolean).length;
   }
-  console.log(`set country on ${written} records in ${opts.table}; ${todo.length - written} changed since read`);
+  console.log(`updated ${written} records in ${opts.table}; ${todo.length - written} changed since read`);
 }
 
 if (require.main === module) {
   main().catch((err) => { console.error(err.message); process.exit(1); });
 }
 
-module.exports = { planCountries };
+module.exports = { planLocations, changedFields };

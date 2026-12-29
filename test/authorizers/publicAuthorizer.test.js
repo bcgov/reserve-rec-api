@@ -12,10 +12,8 @@ const { handler } = require('../../src/handlers/authorizers/public');
 
 const ARN = 'arn:aws:execute-api:ca-central-1:123456789012:abc123/api/GET/facilities/bcparks_7';
 const ALL = 'arn:aws:execute-api:ca-central-1:123456789012:abc123/*';
-const admission = (payload) => `${Buffer.from(JSON.stringify(payload)).toString('base64url')}.sig`;
 const request = (headers = {}) => ({ type: 'REQUEST', methodArn: ARN, headers, requestContext: {} });
 const GUEST = { isAuthenticated: 'false', userId: 'guest', userType: 'guest', email: '', username: '', isAdmin: 'false', role: 'public' };
-const NO_ADMISSION = { admissionPresent: 'false', admissionFacilityKey: '', admissionDateKey: '' };
 
 describe('public authorizer', () => {
   beforeEach(() => {
@@ -33,7 +31,7 @@ describe('public authorizer', () => {
     expect(res).toEqual({
       principalId: 'public',
       policyDocument: { Version: '2012-10-17', Statement: [{ Action: 'execute-api:Invoke', Effect: 'Allow', Resource: ALL }] },
-      context: { ...GUEST, ...NO_ADMISSION },
+      context: GUEST,
     });
     expect(mockVerify).not.toHaveBeenCalled();
   });
@@ -62,24 +60,16 @@ describe('public authorizer', () => {
     expect(res.policyDocument.Statement[0].Effect).toBe('Allow');
   });
 
-  it('passes the unverified admission cookie keys into the context', async () => {
-    const cookie = `theme=dark; bcparks-admission=${admission({ fk: 'bcparks_7::dayuse::1', dk: '2026-07-01' })}; other`;
-    const res = await handler(request({ Cookie: cookie }));
-    expect(res.context).toMatchObject({ admissionPresent: 'true', admissionFacilityKey: 'bcparks_7::dayuse::1', admissionDateKey: '2026-07-01' });
-  });
-
-  it.each([
-    ['without a dot', 'abc'],
-    ['with an undecodable payload', '!!!.sig'],
-  ])('marks an admission cookie %s present but keyless', async (_, value) => {
-    const res = await handler(request({ cookie: `bcparks-admission=${value}` }));
-    expect(res.context).toMatchObject({ admissionPresent: 'true', admissionFacilityKey: '', admissionDateKey: '' });
+  // The booking handler checks the signed cookie itself; the authorizer must not pass unverified claims on.
+  it('adds nothing from an admission cookie to the context', async () => {
+    const res = await handler(request({ Cookie: 'bcparks-admission=eyJmayI6IngifQ.sig' }));
+    expect(res.context).toEqual(GUEST);
   });
 
   it('reads the token from a TOKEN authorizer event', async () => {
     mockVerify.mockResolvedValue({ sub: 'sub-1' });
     const res = await handler({ type: 'TOKEN', authorizationToken: 'Bearer tok', methodArn: ARN });
-    expect(res.context).toMatchObject({ isAuthenticated: 'true', userId: 'sub-1', ...NO_ADMISSION });
+    expect(res.context).toMatchObject({ isAuthenticated: 'true', userId: 'sub-1' });
   });
 
   it('uses routeArn from an HTTP API v2 event', async () => {

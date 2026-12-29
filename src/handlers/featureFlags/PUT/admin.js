@@ -1,5 +1,6 @@
 const { requestIdentity, Exception, logger, sendResponse, checkAuthContext, adminContext, requireRole, writeAuditLog, getNowISO } = require('/opt/base');
 const { getOne, marshall, batchWriteData, REFERENCE_DATA_TABLE_NAME, AUDIT_TABLE_NAME, PutItemCommand } = require('/opt/dynamodb');
+const { adminGetUser } = require('/opt/cognito');
 const { DynamoDBClient } = require('@aws-sdk/client-dynamodb');
 
 const dynamoClient = new DynamoDBClient({ region: process.env.AWS_REGION || 'ca-central-1' });
@@ -36,6 +37,9 @@ exports.handler = async (event, context) => {
       requireRole(event, 'superadmin');
     }
 
+    const username = event?.requestContext?.authorizer?.username || null;
+    const updatedByName = await displayName(username) || authContext.sub || 'unknown';
+
     // Build updated record
     const timestamp = getNowISO();
     const readVersion = currentConfig?.version;
@@ -45,8 +49,8 @@ exports.handler = async (event, context) => {
       flags: body.flags,
       metadata: {
         lastUpdated: timestamp,
-        updatedBy: authContext.userId || 'unknown',
-        updatedByUsername: authContext.username || 'unknown'
+        updatedBy: authContext.sub || 'unknown',
+        updatedByUsername: updatedByName
       },
       version: (readVersion || 0) + 1
     };
@@ -105,3 +109,18 @@ exports.handler = async (event, context) => {
     );
   }
 };
+
+// The access token only carries the Cognito username (a federated ID for IDIR users), so look up
+// the email for the "Last updated by" line. A failed lookup must not block the save.
+async function displayName(username) {
+  if (!username) return null;
+  const userPoolId = process.env.ADMIN_USER_POOL_ID;
+  if (!userPoolId) return username;
+  try {
+    const user = await adminGetUser(userPoolId, username);
+    return user?.UserAttributes?.find((attr) => attr.Name === 'email')?.Value || username;
+  } catch (error) {
+    logger.warn('Could not look up the admin user for feature flags', error?.message || error);
+    return username;
+  }
+}
