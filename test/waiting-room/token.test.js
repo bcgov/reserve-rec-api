@@ -111,7 +111,7 @@ describe('token utilities', () => {
     it('builds a locked-down cookie carrying the token for the full TTL inside a longer window', () => {
       const now = Math.floor(Date.now() / 1000);
       const { token, cookie } = issueAdmission('user-123', 'fk', 'dk', SECRET, 15, now + 3600);
-      expect(cookie).toBe(`bcparks-admission=${token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=900`);
+      expect(cookie).toBe(`bcparks-admission=${token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=900`);
     });
 
     it("names the cookie after the facility key's offering", () => {

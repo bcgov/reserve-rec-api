@@ -80,3 +80,30 @@ describe('backcountry Mode 2 switch', () => {
     }
   });
 });
+
+describe('admin realtime feed', () => {
+  it('lets only the Lambdas that change Mode 2 state, schedules or queues publish to the admin feed', () => {
+    const { stack, construct, template } = build({ viewerFunctionName: 'viewer' });
+    const resources = template.toJSON().Resources;
+    const fns = Object.entries(construct).filter(([, v]) => v?.node?.defaultChild?.cfnResourceType === 'AWS::Lambda::Function');
+    const publishers = fns.filter(([, fn]) => {
+      const env = resources[stack.getLogicalId(fn.node.defaultChild)].Properties.Environment?.Variables ?? {};
+      return 'ADMIN_REALTIME_TABLE_NAME' in env && 'ADMIN_REALTIME_MANAGEMENT_ENDPOINT' in env;
+    }).map(([name]) => name);
+    expect(publishers.sort()).toEqual([
+      'closeQueueFunction', 'createQueuesFunction', 'deleteQueueFunction',
+      'mode2SchedulerFunction', 'mode2SchedulesFunction', 'toggleMode2Function',
+    ]);
+    template.hasResourceProperties('AWS::IAM::Policy', {
+      Roles: [{ Ref: stack.getLogicalId(construct.mode2SchedulesFunction.role.node.defaultChild) }],
+      PolicyDocument: { Statement: Match.arrayWith([Match.objectLike({ Action: ['dynamodb:Query', 'dynamodb:BatchGetItem', 'dynamodb:DeleteItem'] })]) },
+    });
+  });
+
+  it('keeps the queue socket endpoint on the Mode 2 switch beside the admin feed endpoint', () => {
+    const { stack, construct, template } = build({ viewerFunctionName: 'viewer', wsManagementEndpoint: 'https://queue-ws.example.com/ws' });
+    const env = template.toJSON().Resources[stack.getLogicalId(construct.toggleMode2Function.node.defaultChild)].Properties.Environment.Variables;
+    expect(env.WEBSOCKET_MANAGEMENT_ENDPOINT).toBe('https://queue-ws.example.com/ws');
+    expect(env.ADMIN_REALTIME_MANAGEMENT_ENDPOINT).toEqual({ Ref: expect.stringMatching(/adminRealtimeStackwsManagementEndpoint/) });
+  });
+});

@@ -5,7 +5,8 @@ const { validateBookingDates } = require("../dates");
 const { batchTransactData, isTransactionConflict } = require("/opt/dynamodb");
 const { parseAdmissionCookie, validateToken } = require('../../waiting-room/utils/token');
 const { getHmacSigningKey } = require('../../waiting-room/utils/secrets');
-const { getQueueMeta, buildQueueId, getActiveMode2Meta } = require('../../waiting-room/utils/dynamodb');
+const { getQueueMeta, getQueueEntry, buildQueueId, getActiveMode2Meta } = require('../../waiting-room/utils/dynamodb');
+const { isAdmissionSuperseded } = require('../../waiting-room/utils/session');
 const { offeringFor, admissionSatisfies } = require('../../waiting-room/utils/offerings');
 const { GENERIC_FAILURE_MESSAGE, refused } = require('../refusals');
 
@@ -16,6 +17,9 @@ const ADMISSION_REFUSALS = {
   FACILITY_MISMATCH: 'Admission is locked to a different facility',
   DATE_MISMATCH: 'Admission is locked to a different date',
 };
+
+const waitingRoomUnavailable = () =>
+  refused('waiting_room', "We couldn't confirm your place in the waiting room. Try again in a moment.", 503, { code: 'WAITING_ROOM_UNAVAILABLE' });
 
 exports.handler = async (event, context) => {
   logger.info("Bookings POST Activated", requestIdentity(event));
@@ -102,7 +106,7 @@ exports.handler = async (event, context) => {
       } catch (err) {
         // Fail closed: a throttled read under load must not skip admission.
         logger.error('Failed to check waiting room status:', err);
-        throw refused('waiting_room', "We couldn't confirm your place in the waiting room. Try again in a moment.", 503, { code: 'WAITING_ROOM_UNAVAILABLE' });
+        throw waitingRoomUnavailable();
       }
 
       if (mode1Open || mode2On) {
@@ -138,6 +142,18 @@ exports.handler = async (event, context) => {
           const redirect = mode1Open && !['FACILITY_MISMATCH', 'DATE_MISMATCH'].includes(admission.code)
             ? { waitingRoom: true, queueId } : {};
           throw refused('waiting_room', ADMISSION_REFUSALS[admission.code], 403, { ...redirect, code: admission.code });
+        }
+
+        // The token's fk and dk name the queue it was claimed in, Mode 1 or Mode 2.
+        let entry;
+        try {
+          entry = await getQueueEntry(buildQueueId(...admissionPayload.fk.split('#'), admissionPayload.dk), claims.sub);
+        } catch (err) {
+          logger.error('Failed to read waiting room entry:', err);
+          throw waitingRoomUnavailable();
+        }
+        if (entry && isAdmissionSuperseded(entry, admissionPayload)) {
+          throw refused('waiting_room', 'This account claimed its admission in another browser', 403, { code: 'ADMISSION_SUPERSEDED' });
         }
 
         logger.info(`Admission validated for ${claims.sub} booking ${facilityKey}/${startDate}`);

@@ -25,6 +25,7 @@ const {
 } = require('../utils/dynamodb');
 const { accountStatus } = require('/opt/accountStatus');
 const { MODE2_COLLECTION_ID, facilityScope } = require('../utils/offerings');
+const { parseTabId, isOtherSession } = require('../utils/session');
 
 const MAX_ENTRIES_PER_IP = parseInt(process.env.MAX_ENTRIES_PER_IP || '4', 10);
 const TTL_BUFFER_HOURS = 25; // Entry TTL: queue openingTime + 25h (covers post-close cleanup)
@@ -84,6 +85,11 @@ async function requireVerifiedIdToken(event, claims) {
   }
 }
 
+// Cleanup marks a lapsed admission expired up to a minute late; join treats it as expired already.
+const isLapsed = (entry) => ['admitted', 'admitting'].includes(entry.status)
+  && typeof entry.admissionExpiry === 'number'
+  && entry.admissionExpiry <= Math.floor(Date.now() / 1000);
+
 exports.handler = async (event, context) => {
   logger.info('WaitingRoom JOIN:', { path: event.path, method: event.httpMethod });
 
@@ -125,7 +131,7 @@ exports.handler = async (event, context) => {
 
     // Check for existing entry BEFORE checking queue status — an admitted user who
     // reloads the page after queue closes should get their admission status back.
-    const existingEntries = await queryEntriesByUserId(userId);
+    const existingEntries = (await queryEntriesByUserId(userId)).filter(entry => !isLapsed(entry));
     const currentEntry = existingEntries.find(entry => entry.pk === queueId);
     if (currentEntry) {
       // Already in this queue — idempotent return (works even if queue is closed)
@@ -133,6 +139,7 @@ exports.handler = async (event, context) => {
         queueId,
         status: currentEntry.status,
         joinedAt: currentEntry.joinedAt,
+        otherSession: isOtherSession(currentEntry, parseTabId(body.tabId)),
         openingTime: queueMeta.openingTime,
         queueStatus: queueMeta.queueStatus,
         ...mode2Extras,
@@ -194,11 +201,12 @@ exports.handler = async (event, context) => {
     // consistent and may miss an active entry created milliseconds earlier.
     // This prevents unconditional PutItem from overwriting an admitted/admitting entry.
     const existingEntry = await getQueueEntry(queueId, userId);
-    if (existingEntry && ['waiting', 'admitting', 'admitted'].includes(existingEntry.status)) {
+    if (existingEntry && ['waiting', 'admitting', 'admitted'].includes(existingEntry.status) && !isLapsed(existingEntry)) {
       return sendResponse(200, {
         queueId,
         status: existingEntry.status,
         joinedAt: existingEntry.joinedAt,
+        otherSession: isOtherSession(existingEntry, parseTabId(body.tabId)),
         openingTime: queueMeta.openingTime,
         queueStatus: queueMeta.queueStatus,
         ...mode2Extras,

@@ -38,8 +38,12 @@ function testStack() {
 // The stack-level scope helpers handler constructs resolve table names and ARNs through.
 function appScopeStub(stack) {
   return {
+    context: {},
     getAppName: stack.getAppName,
     getDeploymentName: stack.getDeploymentName,
+    isOffline: () => true,
+    createScopedId: stack.createScopedId,
+    createStackId: (stackKey) => [stack.getAppName(), stack.getDeploymentName(), stackKey].join('-'),
     resolveRefDataTableName: () => 'RefTable',
     resolveRefDataTableArn: () => REF_TABLE_ARN,
     resolveTransDataTableName: () => 'TransTable',

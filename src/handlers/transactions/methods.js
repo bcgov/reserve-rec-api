@@ -951,7 +951,11 @@ async function processTokenTransaction(body, userId, adminId) {
         vehicleInformation: body.vehicleInformation ?? bookingRecord.vehicleInformation,
         equipmentInformation: body.equipmentInformation ?? bookingRecord.equipmentInformation,
         smsOptIn: body.smsOptIn,
-        waiver: body.waiver ?? bookingRecord?.waiver
+        waiver: body.waiver ?? bookingRecord?.waiver,
+        // No fallback: completeBooking keeps the hold's partyContext when this is absent.
+        partyInformation: body.partyInformation,
+        nonResidents: body.nonResidents ?? bookingRecord.nonResidents,
+        alternateOccupant: body.alternateOccupant ?? bookingRecord.alternateOccupant,
       },
       { sub: userId, clientTransactionId },
     );

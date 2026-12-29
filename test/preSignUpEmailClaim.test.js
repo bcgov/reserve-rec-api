@@ -325,6 +325,8 @@ describe('PreSignUp mailbox claim', () => {
       .map(([command]) => command.input)
       .find((input) => input.TableName === 'claims' && input.UpdateExpression?.includes('#migrateHoldPending'));
     expect(claimUpdate.ExpressionAttributeValues[':email']).toEqual({ S: 'me@example.test' });
+    // An older confirmation must not apply to the new migrateId
+    expect(claimUpdate.UpdateExpression).toMatch(/ REMOVE #migrateConfirmedUntil$/);
   });
 
   it('updates a BC Parks claim without an email attribute after creating the migration hold', async () => {

@@ -202,6 +202,34 @@ describe('Heartbeat handler', () => {
     expect(storedExpiry()).toBe(NOW + 900);
   });
 
+  describe('admission id', () => {
+    beforeEach(() => {
+      getRequestClaimsFromEvent.mockReturnValue({ sub: 'user-sub-123' });
+      token.parseAdmissionCookie.mockReturnValue('valid-token');
+      db.updateQueueEntryStatus.mockResolvedValue(true);
+    });
+
+    it("keeps the token's admission id in the refreshed token", async () => {
+      token.validateToken.mockReturnValue({ ...validPayload, aid: 'aid-1' });
+      db.getQueueEntry.mockResolvedValue({ ...admittedEntry, admissionId: 'aid-1' });
+
+      const result = await handler(makeEvent());
+      expect(result.statusCode).toBe(200);
+      expect(cookiePayload(result).aid).toBe('aid-1');
+    });
+
+    it('refuses and clears a token whose admission a later claim replaced', async () => {
+      token.validateToken.mockReturnValue({ ...validPayload, aid: 'aid-1' });
+      db.getQueueEntry.mockResolvedValue({ ...admittedEntry, admissionId: 'aid-2' });
+
+      const result = await handler(makeEvent());
+      expect(result.statusCode).toBe(403);
+      expect(JSON.parse(result.body).code).toBe('ADMISSION_SUPERSEDED');
+      expect(result.headers['Set-Cookie']).toMatch(/Max-Age=0/);
+      expect(db.updateQueueEntryStatus).not.toHaveBeenCalled();
+    });
+  });
+
   it("reads, refreshes and clears a backcountry queue's admission under backcountry's cookie", async () => {
     const bcQueueId = 'QUEUE#park#backcountryCamp#1#2025-06-15';
     const bcEntry = { ...admittedEntry, pk: bcQueueId, facilityKey: 'park#backcountryCamp#1' };

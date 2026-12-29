@@ -40,6 +40,7 @@ jest.mock("../../src/handlers/waiting-room/utils/token", () => ({
 jest.mock("../../src/handlers/waiting-room/utils/secrets", () => ({ getHmacSigningKey: jest.fn() }));
 jest.mock("../../src/handlers/waiting-room/utils/dynamodb", () => ({
   getQueueMeta: jest.fn(),
+  getQueueEntry: jest.fn(),
   buildQueueId: jest.fn(() => "queue-1"),
   getActiveMode2Meta: jest.fn(),
 }));
@@ -438,6 +439,55 @@ describe("Bookings POST handler", () => {
           validateToken.mockReturnValue({ sid: "test-user-123", fk: "MODE2#global#1", dk: "", off: "dayuse", m: 2 });
           const result = await handler(backcountryEvent, context);
           expect(result.data).toMatchObject({ code: "OFFERING_MISMATCH" });
+          expect(createBooking).not.toHaveBeenCalled();
+        });
+      });
+
+      describe("admission id", () => {
+        const { validateToken } = require("../../src/handlers/waiting-room/utils/token");
+        const { getHmacSigningKey } = require("../../src/handlers/waiting-room/utils/secrets");
+        const { getQueueEntry, buildQueueId } = require("../../src/handlers/waiting-room/utils/dynamodb");
+        const mode2Token = { sid: "test-user-123", fk: "MODE2#global#1", dk: "2026-07-01", off: "dayuse", m: 2 };
+        const entryAt = (fields) => async (queueId, userId) =>
+          queueId === "QUEUE#MODE2#global#1#2026-07-01" && userId === "test-user-123" ? { status: "admitted", ...fields } : null;
+
+        beforeEach(() => {
+          parseAdmissionCookie.mockReturnValue("token");
+          getHmacSigningKey.mockResolvedValue("key");
+          buildQueueId.mockImplementation((...parts) => `QUEUE#${parts.join("#")}`);
+        });
+
+        afterEach(() => buildQueueId.mockImplementation(() => "queue-1"));
+
+        it("refuses a token whose admission a later claim replaced", async () => {
+          validateToken.mockReturnValue({ ...mode2Token, aid: "aid-1" });
+          getQueueEntry.mockImplementation(entryAt({ admissionId: "aid-2" }));
+          const result = await handler(event, context);
+          expect(result.status).toBe(403);
+          expect(result.data).toMatchObject({ code: "ADMISSION_SUPERSEDED" });
+          expect(createBooking).not.toHaveBeenCalled();
+        });
+
+        it("books with the token of the latest claim", async () => {
+          validateToken.mockReturnValue({ ...mode2Token, aid: "aid-2" });
+          getQueueEntry.mockImplementation(entryAt({ admissionId: "aid-2" }));
+          await handler(event, context);
+          expect(createBooking).toHaveBeenCalled();
+        });
+
+        it("books when the entry was claimed before admission ids existed", async () => {
+          validateToken.mockReturnValue(mode2Token);
+          getQueueEntry.mockImplementation(entryAt({}));
+          await handler(event, context);
+          expect(createBooking).toHaveBeenCalled();
+        });
+
+        it("refuses with a 503 when the entry read fails", async () => {
+          validateToken.mockReturnValue({ ...mode2Token, aid: "aid-1" });
+          getQueueEntry.mockRejectedValue(new Error("ThrottlingException"));
+          const result = await handler(event, context);
+          expect(result.status).toBe(503);
+          expect(result.data).toMatchObject({ code: "WAITING_ROOM_UNAVAILABLE" });
           expect(createBooking).not.toHaveBeenCalled();
         });
       });

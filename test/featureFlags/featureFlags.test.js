@@ -8,6 +8,9 @@ jest.mock('@aws-sdk/client-dynamodb', () => ({
   DynamoDBClient: jest.fn(() => ({ send: (cmd) => mockDb.send(cmd) })),
 }));
 
+const mockAdminGetUser = jest.fn();
+jest.mock('/opt/cognito', () => ({ adminGetUser: (...args) => mockAdminGetUser(...args) }));
+
 const { handler: putHandler } = require('../../src/handlers/featureFlags/PUT/admin');
 const { handler: adminGet } = require('../../src/handlers/featureFlags/GET/admin');
 const { handler: publicGet } = require('../../src/handlers/featureFlags/GET/public');
@@ -22,6 +25,12 @@ const data = (res) => JSON.parse(res.body).data;
 
 beforeEach(() => {
   mockDb = memoryDynamo();
+  mockAdminGetUser.mockReset();
+  process.env.ADMIN_USER_POOL_ID = 'ca-central-1_pool';
+});
+
+afterAll(() => {
+  delete process.env.ADMIN_USER_POOL_ID;
 });
 
 describe('PUT /feature-flags', () => {
@@ -47,6 +56,53 @@ describe('PUT /feature-flags', () => {
     expect(entry).toMatchObject({
       pk: 'sub-root', gsipk: 'entity::featureFlags', operation: 'FEATURE_FLAGS_UPDATE',
       metadata: { userId: 'sub-root', role: 'superadmin', previousFlags: { enablePayments: true }, newFlags: { enablePayments: false } },
+    });
+  });
+
+  describe('last updated by (#529)', () => {
+    const named = { ...superadmin, userId: 'sub-boss', username: 'AzureIDIR_abc123' };
+    const metadata = () => mockDb.get(REF, 'config', 'featureFlags').metadata;
+
+    it('records the caller\'s sub and email', async () => {
+      mockAdminGetUser.mockResolvedValue({ UserAttributes: [{ Name: 'sub', Value: 'sub-boss' }, { Name: 'email', Value: 'pat@gov.bc.ca' }] });
+
+      const res = await putHandler(put({ flags: { enablePayments: true } }, named), {});
+
+      expect(mockAdminGetUser).toHaveBeenCalledWith('ca-central-1_pool', 'AzureIDIR_abc123');
+      expect(metadata()).toMatchObject({ updatedBy: 'sub-boss', updatedByUsername: 'pat@gov.bc.ca' });
+      expect(data(res).metadata).toMatchObject({ updatedBy: 'sub-boss', updatedByUsername: 'pat@gov.bc.ca' });
+    });
+
+    it('falls back to the username when the user has no email', async () => {
+      mockAdminGetUser.mockResolvedValue({ UserAttributes: [{ Name: 'sub', Value: 'sub-boss' }] });
+      await putHandler(put({ flags: { enablePayments: true } }, named), {});
+      expect(metadata()).toMatchObject({ updatedBy: 'sub-boss', updatedByUsername: 'AzureIDIR_abc123' });
+    });
+
+    it('still saves, under the username, when the lookup fails', async () => {
+      mockAdminGetUser.mockRejectedValue(new Error('Failed to get user'));
+      const res = await putHandler(put({ flags: { enablePayments: true } }, named), {});
+      expect(res.statusCode).toBe(200);
+      expect(metadata()).toMatchObject({ updatedBy: 'sub-boss', updatedByUsername: 'AzureIDIR_abc123' });
+    });
+
+    it('skips the lookup when no user pool is configured', async () => {
+      delete process.env.ADMIN_USER_POOL_ID;
+      await putHandler(put({ flags: { enablePayments: true } }, named), {});
+      expect(mockAdminGetUser).not.toHaveBeenCalled();
+      expect(metadata()).toMatchObject({ updatedBy: 'sub-boss', updatedByUsername: 'AzureIDIR_abc123' });
+    });
+
+    it('uses the sub when the authorizer passes no username', async () => {
+      await putHandler(put({ flags: { enablePayments: true } }), {});
+      expect(mockAdminGetUser).not.toHaveBeenCalled();
+      expect(metadata()).toMatchObject({ updatedBy: 'sub-boss', updatedByUsername: 'sub-boss' });
+    });
+
+    it('does not look the user up when the request is refused', async () => {
+      const res = await putHandler(put({ flags: { enablePayments: true } }, { ...staff, username: 'someone' }), {});
+      expect(res.statusCode).toBe(403);
+      expect(mockAdminGetUser).not.toHaveBeenCalled();
     });
   });
 
@@ -132,10 +188,10 @@ describe('GET /feature-flags', () => {
     expect(data(await publicGet({ httpMethod: 'GET' }, {}))).toEqual({ enablePayments: false });
   });
 
-  it('public read with admin=true returns the full record', async () => {
-    mockDb.put(REF, stored);
+  it('public read with admin=true returns the flags and version but not who saved them', async () => {
+    mockDb.put(REF, { ...stored, metadata: { ...stored.metadata, updatedBy: 'sub-boss', updatedByUsername: 'pat@gov.bc.ca' } });
     expect(data(await publicGet({ httpMethod: 'GET', queryStringParameters: { admin: 'true' } }, {}))).toEqual({
-      flags: { enablePayments: false }, metadata: { lastUpdated: '2026-10-01T00:00:00.000Z' }, version: 3,
+      flags: { enablePayments: false }, metadata: null, version: 3,
     });
   });
 

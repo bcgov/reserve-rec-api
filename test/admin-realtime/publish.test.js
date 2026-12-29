@@ -30,7 +30,7 @@ jest.mock('/opt/dynamodb', () => ({
 }));
 
 process.env.ADMIN_REALTIME_TABLE_NAME = 'AdminRealtimeTable';
-process.env.WEBSOCKET_MANAGEMENT_ENDPOINT = 'https://abc.execute-api.ca-central-1.amazonaws.com/ws';
+process.env.ADMIN_REALTIME_MANAGEMENT_ENDPOINT = 'https://abc.execute-api.ca-central-1.amazonaws.com/ws';
 
 const dynamodb = require('/opt/dynamodb');
 const { logger } = require('/opt/base');

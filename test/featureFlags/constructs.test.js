@@ -21,7 +21,7 @@ const { AdminFeatureFlagsConstruct } = require('../../src/handlers/featureFlags/
 
 const REF_TABLE_ARN = 'arn:aws:dynamodb:ca-central-1:111111111111:table/RefTable';
 
-function synth() {
+function synth(environment) {
   const stack = new Stack(new App(), 'Test');
   stack.concreteStackId = 'Test';
   stack.createScopedId = (id, suffix = 'Construct') => `${id}-${suffix}`;
@@ -45,7 +45,7 @@ function synth() {
   const authorizer = new apigw.RequestAuthorizer(stack, 'Authorizer', { handler: authFn, identitySources: [apigw.IdentitySource.header('Authorization')] });
   const layer = lambda.LayerVersion.fromLayerVersionArn(stack, 'Layer', 'arn:aws:lambda:ca-central-1:111111111111:layer:Base:1');
 
-  const construct = new AdminFeatureFlagsConstruct(stack, 'FeatureFlags', { api, authorizer, layers: [layer] });
+  const construct = new AdminFeatureFlagsConstruct(stack, 'FeatureFlags', { api, authorizer, layers: [layer], environment });
   return { stack, construct, template: Template.fromStack(stack) };
 }
 
@@ -115,5 +115,33 @@ describe('AdminFeatureFlagsConstruct', () => {
 
     expect(refActions).toEqual(expect.arrayContaining(['dynamodb:GetItem', 'dynamodb:Query']));
     expect(actionsOf(statements).filter((a) => /Put|Update|Delete|BatchWrite|Write/.test(a))).toEqual([]);
+  });
+});
+
+describe('AdminFeatureFlagsConstruct user lookup (#529)', () => {
+  const statementsFor = ({ stack, template }, fn) => {
+    const roleLogicalId = stack.getLogicalId(fn.role.node.defaultChild);
+    return Object.values(template.findResources('AWS::IAM::Policy'))
+      .filter((p) => p.Properties.Roles.some((r) => r.Ref === roleLogicalId))
+      .flatMap((p) => p.Properties.PolicyDocument.Statement);
+  };
+  const cognitoStatements = (list) => list.filter((s) => [].concat(s.Action).some((a) => a.startsWith('cognito-idp:')));
+
+  it('lets only the PUT handler call AdminGetUser, on the admin pool', () => {
+    const built = synth({ ADMIN_USER_POOL_ID: 'ca-central-1_pool' });
+    const [statement, ...rest] = cognitoStatements(statementsFor(built, built.construct.featureFlagsPutFunction));
+
+    expect(rest).toEqual([]);
+    expect(statement.Action).toBe('cognito-idp:AdminGetUser');
+    expect(JSON.stringify(statement.Resource)).toContain(':userpool/ca-central-1_pool');
+    expect(cognitoStatements(statementsFor(built, built.construct.featureFlagsGetAdminFunction))).toEqual([]);
+    expect(built.template.findResources('AWS::Lambda::Function', {
+      Properties: { Environment: { Variables: { ADMIN_USER_POOL_ID: 'ca-central-1_pool' } } },
+    })).not.toEqual({});
+  });
+
+  it('grants nothing when no admin pool is configured', () => {
+    const built = synth();
+    expect(cognitoStatements(statementsFor(built, built.construct.featureFlagsPutFunction))).toEqual([]);
   });
 });
