@@ -14,6 +14,7 @@ jest.mock("/opt/base", () => {
     getNowISO: jest.fn(() => "2026-06-10T12:00:00.000Z"),
     epochToISO: jest.fn(),
     isoToEpoch: jest.fn(),
+    calculatePartySize: jest.requireActual("/opt/base").calculatePartySize,
   };
 });
 
@@ -49,7 +50,7 @@ jest.mock("../../src/handlers/facilities/methods", () => ({
 jest.mock("../../src/handlers/productDates/methods", () => ({ fetchProductDates: jest.fn() }));
 jest.mock("@aws-sdk/util-dynamodb", () => ({ unmarshall: jest.fn((x) => x) }));
 
-const { getOneByGlobalId, getOne, runQuery } = require("/opt/dynamodb");
+const { getOneByGlobalId, getOne, runQuery, batchTransactData } = require("/opt/dynamodb");
 const { getUserInfoBySub } = require("../../src/handlers/users/methods");
 const { getFacilityByFacilityId } = require("../../src/handlers/facilities/methods");
 const {
@@ -292,6 +293,122 @@ describe("completeBooking", () => {
   });
 });
 
+describe("completeBooking occupant details", () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.useFakeTimers({ now: NOW, doNotFake: ["nextTick", "setImmediate"] });
+    getOneByGlobalId.mockResolvedValue(storedBooking({ partyContext: { adult: 2 } }));
+    getFacilityByFacilityId.mockResolvedValue({});
+    getOne.mockResolvedValue({ review: { state: "approved" } });
+    getUserInfoBySub.mockResolvedValue(cognitoUser({
+      given_name: "Jane", family_name: "Camper", email: "jane@example.invalid", email_verified: "true",
+    }));
+    routeRunQuery();
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  const body = (extra = {}) => ({ namedOccupant: { firstName: "Jane" }, ...extra });
+  const alternate = {
+    firstName: "  Sam ",
+    lastName: "Hiker",
+    contactInfo: {
+      email: "sam@example.invalid",
+      mobilePhone: "250 555 0101",
+      homePhone: "",
+      streetAddress: "1 Trail Rd",
+      city: "Squamish",
+      postalCode: "V8B 0A1",
+      province: "BC",
+      country: "CA",
+    },
+  };
+  const withContact = (contactInfo) => ({ ...alternate, contactInfo: { ...alternate.contactInfo, ...contactInfo } });
+  const complete = (extra, options = { sub: "sub-1" }) => completeBooking("bk-1", "sess-1", body(extra), options);
+  const valuesOf = async (extra, options) => (await complete(extra, options)).updateRequests[0].data.ExpressionAttributeValues;
+
+  it("replaces the held party with the party sent", async () => {
+    const values = await valuesOf({ partyInformation: { adult: 1, senior: 1, youth: 2 } });
+
+    expect(values[":partyContext"]).toEqual({ adult: 1, senior: 1, youth: 2, child: 0 });
+  });
+
+  it("stores non-residents per group, checked against the party sent", async () => {
+    const values = await valuesOf({ partyInformation: { adult: 1, youth: 2 }, nonResidents: { adult: 1, youth: 2 } });
+
+    expect(values[":nonResidents"]).toEqual({ adult: 1, youth: 2, child: 0 });
+  });
+
+  it("accepts a party of residents only", async () => {
+    const values = await valuesOf({ nonResidents: { adult: 0, youth: 0, child: 0 } });
+
+    expect(values[":nonResidents"]).toEqual({ adult: 0, youth: 0, child: 0 });
+  });
+
+  it("stores a trimmed alternate occupant beside the account holder", async () => {
+    const values = await valuesOf({ alternateOccupant: alternate });
+
+    expect(values[":alternateOccupant"]).toEqual({
+      firstName: "Sam",
+      lastName: "Hiker",
+      contactInfo: {
+        email: "sam@example.invalid", mobilePhone: "250 555 0101", streetAddress: "1 Trail Rd",
+        city: "Squamish", postalCode: "V8B 0A1", province: "BC", country: "CA",
+      },
+    });
+    expect(values[":namedOccupant"]).toMatchObject({ firstName: "Jane", contactInfo: { email: "jane@example.invalid" } });
+  });
+
+  it("removes a stored alternate occupant when none is sent", async () => {
+    const { updateRequests } = await complete({ alternateOccupant: null });
+
+    expect(updateRequests[0].data.UpdateExpression).toContain("REMOVE");
+    expect(updateRequests[0].data.UpdateExpression).toContain("#alternateOccupant");
+    expect(updateRequests[0].data.ExpressionAttributeValues).not.toHaveProperty(":alternateOccupant");
+  });
+
+  it("leaves party and residency as they are on a request without the new fields", async () => {
+    const values = await valuesOf({});
+
+    expect(values).not.toHaveProperty(":partyContext");
+    expect(values).not.toHaveProperty(":nonResidents");
+    expect(values[":status"]).toBe("confirmed");
+  });
+
+  it.each([
+    ["an empty party", { partyInformation: { adult: 0 } }],
+    ["a party of 11", { partyInformation: { adult: 10, child: 1 } }],
+    ["a fractional count", { partyInformation: { adult: 1.5 } }],
+    ["more non-resident youth than the party sent", { partyInformation: { adult: 2, youth: 1 }, nonResidents: { youth: 2 } }],
+    ["more non-resident adults than the held party", { nonResidents: { adult: 3 } }],
+    ["non-resident children when the party has none", { nonResidents: { child: 1 } }],
+    ["an alternate occupant with a bad email", { alternateOccupant: withContact({ email: "sam@example" }) }],
+    ["an alternate occupant with no last name", { alternateOccupant: { ...alternate, lastName: "  " } }],
+    ["an alternate occupant with no street address", { alternateOccupant: withContact({ streetAddress: " " }) }],
+    ["an alternate occupant with no mobile phone", { alternateOccupant: withContact({ mobilePhone: undefined }) }],
+    ["an alternate occupant with a long home phone", { alternateOccupant: withContact({ homePhone: "1".repeat(21) }) }],
+  ])("refuses %s as invalid and keeps the hold", async (_, extra) => {
+    await expect(complete(extra)).rejects.toMatchObject({ code: 400, data: { refusal: "invalid" } });
+    expect(batchTransactData).not.toHaveBeenCalled();
+  });
+
+  it("ignores all three on a server-side completion with no sub", async () => {
+    const { updateRequests } = await complete(
+      { partyInformation: { adult: 11 }, nonResidents: { adult: 99 }, alternateOccupant: alternate },
+      {},
+    );
+    const values = updateRequests[0].data.ExpressionAttributeValues;
+
+    expect(updateRequests[0].data.UpdateExpression).not.toContain("#alternateOccupant");
+    expect(values).not.toHaveProperty(":partyContext");
+    expect(values).not.toHaveProperty(":nonResidents");
+    expect(values).not.toHaveProperty(":alternateOccupant");
+    expect(values[":status"]).toBe("confirmed");
+  });
+});
+
 describe("generateEmailParams", () => {
   beforeEach(() => {
     jest.clearAllMocks();
@@ -331,6 +448,30 @@ describe("generateEmailParams", () => {
       accountBookingUrl: "https://reserve.example.ca/backcountry/account/bookings/bk-1",
       cancellationUrl: "https://reserve.example.ca/backcountry/account/bookings/cancel/bk-1",
     });
+  });
+
+  it("names the person the booking is for and addresses a copy to them", async () => {
+    routeRunQuery();
+
+    const params = await generateEmailParams(storedBooking({
+      namedOccupant: { firstName: "Jane", lastName: "Camper" },
+      alternateOccupant: { firstName: "Sam", lastName: "Hiker", contactInfo: { email: "sam@example.invalid" } },
+    }));
+
+    expect(params.customer).toMatchObject({ firstName: "Sam", lastName: "Hiker" });
+    expect(params.alternateOccupantEmail).toBe("sam@example.invalid");
+  });
+
+  it("names the account holder when an alternate occupant is being removed", async () => {
+    routeRunQuery();
+
+    const params = await generateEmailParams(storedBooking({
+      namedOccupant: { firstName: "Jane", lastName: "Camper" },
+      alternateOccupant: { action: "remove" },
+    }));
+
+    expect(params.customer).toMatchObject({ firstName: "Jane", lastName: "Camper" });
+    expect(params.alternateOccupantEmail).toBeNull();
   });
 
   it("falls back to plain dates, the collectionId and no links when lookups give nothing", async () => {

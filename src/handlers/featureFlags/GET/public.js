@@ -16,10 +16,11 @@ exports.handler = async (event, context) => {
     const configItem = await getOne('config', 'featureFlags', REFERENCE_DATA_TABLE_NAME);
     
     if (isAdminRequest) {
-      // Admin request: return full record including metadata
+      // Legacy shape for old admin builds (the admin app now reads GET /featureFlags/admin).
+      // No auth here, so metadata stays out: it names the staff member who last saved the flags.
       const response = {
         flags: configItem?.flags || { enablePayments: true },
-        metadata: configItem?.metadata || null,
+        metadata: null,
         version: configItem?.version || 0
       };
       return sendResponse(200, response, 'Success', null, context);

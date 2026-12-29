@@ -141,4 +141,71 @@ describe('PostAuthentication migration state sync', () => {
       { error: expect.stringMatching(/unavailable/) },
     );
   });
+
+  describe('confirmed transfer', () => {
+    const MIGRATE_ID = '4e707c5a-68f1-4728-b09e-2b5b691b86e6';
+    const signIn = () => handler({
+      triggerSource: 'PostAuthentication_Authentication',
+      userPoolId: 'public-user-pool',
+      userName: 'parks@example.test',
+      request: { userAttributes: { email: 'parks@example.test' } },
+    });
+    function confirmedClaim(confirmedUntil) {
+      mockDdbSend.mockResolvedValue({
+        Item: {
+          owner: { S: 'parks@example.test' },
+          source: { S: 'bcparks' },
+          migrateHoldPending: { BOOL: false },
+          migrateId: { S: MIGRATE_ID },
+          migrateTargetName: { S: 'Test User' },
+          ...(confirmedUntil === undefined ? {} : { migrateConfirmedUntil: { N: String(confirmedUntil) } }),
+        },
+      });
+    }
+
+    it('marks the user as confirmed until the hold expires', async () => {
+      confirmedClaim(Date.now() + 60_000);
+
+      await signIn();
+
+      expect(mockCognitoSend.mock.calls[0][0].input.UserAttributes).toEqual([
+        { Name: 'custom:migrationPending', Value: 'confirmed' },
+        { Name: 'custom:migrationId', Value: MIGRATE_ID },
+        { Name: 'custom:migrationTargetName', Value: 'Test User' },
+      ]);
+    });
+
+    it.each([
+      ['the hold has expired', Date.now() - 1],
+      ['the claim has no confirmation', undefined],
+    ])('clears the migration attributes when %s', async (_label, confirmedUntil) => {
+      confirmedClaim(confirmedUntil);
+
+      await signIn();
+
+      expect(mockCognitoSend.mock.calls[0][0].input.UserAttributes).toEqual([
+        { Name: 'custom:migrationPending', Value: 'false' },
+        { Name: 'custom:migrationId', Value: 'none' },
+        { Name: 'custom:migrationTargetName', Value: 'none' },
+      ]);
+    });
+
+    it('reports a new pending migration before an old confirmation', async () => {
+      mockDdbSend.mockResolvedValue({
+        Item: {
+          owner: { S: 'parks@example.test' },
+          source: { S: 'bcparks' },
+          migrateHoldPending: { BOOL: true },
+          migrateId: { S: MIGRATE_ID },
+          migrateConfirmedUntil: { N: String(Date.now() + 60_000) },
+        },
+      });
+
+      await signIn();
+
+      expect(mockCognitoSend.mock.calls[0][0].input.UserAttributes[0]).toEqual(
+        { Name: 'custom:migrationPending', Value: 'true' },
+      );
+    });
+  });
 });

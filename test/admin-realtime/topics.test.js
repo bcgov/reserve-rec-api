@@ -1,8 +1,8 @@
 const { marshall, unmarshall } = require('@aws-sdk/util-dynamodb');
 const { TOPICS, canSubscribe } = require('../../src/handlers/admin-realtime/topics');
-const { STREAM_SOURCES } = require('../../lib/admin-realtime-stack/admin-realtime-stack');
+const { EXTERNAL_STREAM_SOURCES, STREAM_SOURCES } = require('../../lib/admin-realtime-stack/admin-realtime-stack');
 
-const { customers } = TOPICS;
+const { customers, waitingRoom } = TOPICS;
 
 describe('TOPICS registry', () => {
   afterEach(() => { delete process.env.REALTIME_STAFF_ADDED_ENABLED; });
@@ -16,7 +16,7 @@ describe('TOPICS registry', () => {
     if (topic.source === null) {
       expect(topic.filters).toBeUndefined();
     } else {
-      expect(Object.keys(STREAM_SOURCES)).toContain(topic.source);
+      expect([...Object.keys(STREAM_SOURCES), ...EXTERNAL_STREAM_SOURCES]).toContain(topic.source);
       expect(typeof topic.filters).toBe('function');
       expect(typeof topic.resolve).toBe('function');
     }
@@ -24,11 +24,12 @@ describe('TOPICS registry', () => {
 });
 
 // Event-source filter semantics Lambda uses (EventBridge patterns): every key must match;
-// an array matches a leaf if any entry does; { exists } tests presence of the leaf.
+// an array matches a leaf if any entry does; { exists } tests presence of the leaf, { prefix } its start.
 function matches(pattern, value) {
   if (Array.isArray(pattern)) {
     return pattern.some((p) => {
       if (p && typeof p === 'object' && 'exists' in p) return p.exists === (value !== undefined);
+      if (p && typeof p === 'object' && 'prefix' in p) return typeof value === 'string' && value.startsWith(p.prefix);
       return value === p;
     });
   }
@@ -197,7 +198,6 @@ describe('customers.audience', () => {
 
 describe('waitingRoom', () => {
   afterEach(() => { delete process.env.REALTIME_STAFF_ADDED_ENABLED; });
-  const { waitingRoom } = TOPICS;
   const changed = { type: 'changed', id: 'QUEUE#MODE2#global#1#2026-12-17', data: { offering: 'dayuse' } };
 
   it('sends changes to superadmins only, like the waiting room admin routes', () => {
@@ -210,6 +210,30 @@ describe('waitingRoom', () => {
     process.env.REALTIME_STAFF_ADDED_ENABLED = 'true';
     expect(canSubscribe('waitingRoom', { superadmin: 'superadmin' })).toBe(true);
     expect(canSubscribe('waitingRoom', { bcparks_1: 'staff' })).toBe(false);
+  });
+
+  const queueId = 'QUEUE#bcparks_1#backcountryCamp#1#2026-12-20';
+  const meta = { pk: queueId, sk: 'META', queueStatus: 'releasing', totalEntries: 5, admittedCount: 2, updatedAt: 1 };
+  const passes = (rec) => waitingRoom.filters().some((f) => matches(f, rec));
+
+  it('filters to queue META inserts and changes only', () => {
+    expect(passes(record('INSERT', meta))).toBe(true);
+    expect(passes(record('MODIFY', { ...meta, totalEntries: 6 }, meta))).toBe(true);
+    expect(passes(record('INSERT', { pk: queueId, sk: 'ENTRY#sub-1', status: 'waiting' }))).toBe(false);
+    expect(passes(record('MODIFY', { pk: 'CONN#c1', sk: 'META', queueId }, { pk: 'CONN#c1', sk: 'META' }))).toBe(false);
+    expect(passes({ ...record('INSERT', meta), eventName: 'REMOVE' })).toBe(false);
+  });
+
+  it('resolves a count change to the counts message', () => {
+    expect(waitingRoom.resolve(record('MODIFY', { ...meta, totalEntries: 6 }, meta), { unmarshall })).toEqual({
+      type: 'counts',
+      id: queueId,
+      data: { offering: 'backcountry', queueStatus: 'releasing', totalEntries: 6, admittedCount: 2, abandonedCount: 0 },
+    });
+  });
+
+  it('returns null when no count or status changed', () => {
+    expect(waitingRoom.resolve(record('MODIFY', { ...meta, updatedAt: 2 }, meta), { unmarshall })).toBeNull();
   });
 });
 
