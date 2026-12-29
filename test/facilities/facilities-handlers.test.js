@@ -69,6 +69,30 @@ describe('GET /facilities/{collectionId}/{facilityType}/{facilityId}', () => {
     expect(parse(res).data).toEqual({ displayName: 'Lot A' });
   });
 
+  describe('with its activities', () => {
+    const withActivities = event({ pathParameters: single, queryStringParameters: { fetchActivities: 'true' } });
+    const ids = (res) => parse(res).data.activities.map((activity) => activity.activityId);
+
+    beforeEach(() => {
+      getOne.mockResolvedValue({ ...STORED });
+      runQuery.mockResolvedValue({ items: [7, 1, 2].map((id) => ({ pk2: `activity::${COL}`, sk2: `dayuse::${id}` })) });
+      // Older records have no isVisible flag at all; they stay public.
+      batchGetData.mockResolvedValue([
+        { activityId: 7, isVisible: false },
+        { activityId: 1, isVisible: true },
+        { activityId: 2 },
+      ]);
+    });
+
+    it('leaves draft activities out for public callers', async () => {
+      expect(ids(await publicGet(withActivities))).toEqual([1, 2]);
+    });
+
+    it('keeps draft activities for staff', async () => {
+      expect(ids(await adminGet(withActivities))).toEqual([7, 1, 2]);
+    });
+  });
+
   it('strips only adminNotes for staff', async () => {
     getOne.mockResolvedValue({ ...STORED });
     const res = await adminGet(event({ pathParameters: single }));
