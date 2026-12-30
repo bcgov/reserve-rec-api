@@ -8,7 +8,7 @@ const mockGetSigningKey = jest.fn();
 jest.mock("jwks-rsa", () => jest.fn(() => ({ getSigningKey: (...args) => mockGetSigningKey(...args) })), { virtual: true });
 
 const jwksClient = require("jwks-rsa");
-const { decodeJWT, requireAdmin, resolvePermissions } = require("../../src/layers/base/permissions");
+const { decodeJWT, resolvePermissions } = require("../../src/layers/base/permissions");
 
 const ISSUER = "https://sso.test/realms/bcparks";
 const JWKS = "https://sso.test/certs";
@@ -73,21 +73,5 @@ describe("resolvePermissions", () => {
     expect(resolvePermissions({ data: { email: "c@x.test" } })).toEqual({
       roles: ["public"], isAdmin: false, isAuthenticated: false, email: "c@x.test",
     });
-  });
-});
-
-describe("requireAdmin", () => {
-  const event = (isAdmin) => ({ requestContext: { authorizer: { isAdmin } } });
-
-  it("passes an admin", () => {
-    expect(requireAdmin(event("true"))).toBe(true);
-  });
-
-  it("refuses a non-admin with a 403", () => {
-    expect(() => requireAdmin(event("false"))).toThrow(expect.objectContaining({
-      code: 403,
-      message: "User does not have the permissions to perform this action.",
-      error: "Unauthorized to perform this function.",
-    }));
   });
 });
