@@ -1,7 +1,7 @@
 'use strict';
 
 const { Exception, logger, sendResponse, getRequestClaimsFromEvent } = require('/opt/base');
-const { getQueueEntry, updateQueueEntryStatus } = require('../utils/dynamodb');
+const { buildQueueId, getQueueEntry, updateQueueEntryStatus } = require('../utils/dynamodb');
 const {
   parseAdmissionCookie,
   validateToken,
@@ -34,7 +34,7 @@ exports.handler = async (event, context) => {
 
     const body = JSON.parse(event?.body || '{}');
     const { queueId } = body;
-    // The queue's offering names the cookie; the entry check below still ties the token to this queue.
+    // The queue's offering names the cookie; the queue check below ties the token to this queue.
     const offering = queueOffering(queueId);
 
     // Parse and validate the admission cookie
@@ -60,15 +60,16 @@ exports.handler = async (event, context) => {
       throw new Exception('Missing required field: queueId', { code: 400 });
     }
 
+    // Refuse a cookie minted for another queue; leave it set, as it is still valid there.
+    // This runs before the entry check, which clears the cookie.
+    if (queueId !== buildQueueId(...payload.fk.split('#'), payload.dk)) {
+      return deny(offering, 403, 'Admission does not match this queue', 'QUEUE_MISMATCH', false);
+    }
+
     // Verify the queue entry is still admitted
     const entry = await getQueueEntry(queueId, userId);
     if (!entry || entry.status !== 'admitted') {
       return deny(offering, 403, 'Admission expired or revoked', 'EXPIRED');
-    }
-
-    // Refuse a cookie minted for another queue; leave it set, as it is still valid there.
-    if (payload.fk !== entry.facilityKey || payload.dk !== entry.dateKey) {
-      return deny(offering, 403, 'Admission does not match this queue', 'QUEUE_MISMATCH', false);
     }
 
     if (isAdmissionSuperseded(entry, payload)) {
