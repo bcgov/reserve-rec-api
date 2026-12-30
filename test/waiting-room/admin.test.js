@@ -28,6 +28,7 @@ jest.mock('../../src/handlers/waiting-room/utils/dynamodb', () => ({
   updateQueueMetaLastReleasedAt: jest.fn(),
   queryQueueEntries: jest.fn(),
   updateQueueEntryStatus: jest.fn(),
+  incrementAbandonedCount: jest.fn().mockResolvedValue(),
   deleteQueueMeta: jest.fn(),
   batchDeleteItems: jest.fn(),
   getActiveMode2QueueId: jest.fn(),
@@ -355,10 +356,10 @@ describe('close-queue handler', () => {
     db.getQueueMeta.mockResolvedValue({ queueStatus: 'releasing' });
     db.updateQueueMetaStatus.mockResolvedValue({});
     db.queryQueueEntries.mockResolvedValue([
-      { pk: queueId, userId: 'user1' },
-      { pk: queueId, userId: 'user2' },
+      { pk: queueId, userId: 'user1', status: 'waiting' },
+      { pk: queueId, userId: 'user2', status: 'admitting' },
     ]);
-    db.updateQueueEntryStatus.mockResolvedValue({});
+    db.updateQueueEntryStatus.mockResolvedValue(true);
 
     const res = await handler({ pathParameters: { queueId: encodeURIComponent(queueId) } });
     expect(res.statusCode).toBe(200);
@@ -366,6 +367,31 @@ describe('close-queue handler', () => {
     expect(body.data.abandonedCount).toBe(2);
     expect(db.updateQueueMetaStatus).toHaveBeenCalledWith(queueId, 'closed');
     expect(db.updateQueueEntryStatus).toHaveBeenCalledTimes(2);
+    expect(db.incrementAbandonedCount.mock.calls).toEqual([[queueId, 2]]);
+  });
+
+  it('does not count someone who was let in or left while the queue was closing', async () => {
+    db.getQueueMeta.mockResolvedValue({ queueStatus: 'releasing' });
+    db.queryQueueEntries.mockResolvedValue([
+      { pk: queueId, userId: 'user1', status: 'waiting' },
+      { pk: queueId, userId: 'user2', status: 'waiting' },
+    ]);
+    db.updateQueueEntryStatus.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+
+    const res = await handler({ pathParameters: { queueId: encodeURIComponent(queueId) } });
+    expect(JSON.parse(res.body).data.abandonedCount).toBe(1);
+    expect(db.updateQueueEntryStatus).toHaveBeenCalledWith(queueId, 'user1', 'abandoned', 'waiting', { abandonedAt: NOW_UNIX });
+    expect(db.incrementAbandonedCount.mock.calls).toEqual([[queueId, 1]]);
+  });
+
+  it('still closes the queue when the abandoned total cannot be saved', async () => {
+    db.getQueueMeta.mockResolvedValue({ queueStatus: 'releasing' });
+    db.queryQueueEntries.mockResolvedValue([{ pk: queueId, userId: 'user1', status: 'waiting' }]);
+    db.updateQueueEntryStatus.mockResolvedValue(true);
+    db.incrementAbandonedCount.mockRejectedValueOnce(new Error('DDB error'));
+
+    const res = await handler({ pathParameters: { queueId: encodeURIComponent(queueId) } });
+    expect(res.statusCode).toBe(200);
   });
 
   it('pushes queueClosed and disconnects each connected client', async () => {
@@ -547,6 +573,7 @@ describe('queue-metrics handler', () => {
     openingTime: '2025-06-01T14:00:00Z',
     totalEntries: 5,
     admittedCount: 2,
+    abandonedCount: 3,
     updatedAt: NOW_UNIX,
   };
 
@@ -569,6 +596,7 @@ describe('queue-metrics handler', () => {
     expect(body.data.counts.expired).toBe(1);
     expect(body.data.counts.admitting).toBe(0);
     expect(body.data.counts.abandoned).toBe(0);
+    expect(body.data).toMatchObject({ admittedCount: 2, abandonedCount: 3 });
   });
 
   it('returns 400 when queueId missing', async () => {
@@ -813,11 +841,12 @@ describe('toggle-mode2 handler', () => {
     expect(res.statusCode).toBe(200);
 
     expect(db.updateQueueEntryStatus).toHaveBeenCalledWith(
-      'QUEUE#MODE2#global#1#2026-03-05', 'user-1', 'abandoned', null, { abandonedAt: NOW_UNIX },
+      'QUEUE#MODE2#global#1#2026-03-05', 'user-1', 'abandoned', 'waiting', { abandonedAt: NOW_UNIX },
     );
     expect(db.updateQueueEntryStatus).toHaveBeenCalledWith(
-      'QUEUE#MODE2#global#1#2026-03-05', 'user-2', 'abandoned', null, { abandonedAt: NOW_UNIX },
+      'QUEUE#MODE2#global#1#2026-03-05', 'user-2', 'abandoned', 'admitting', { abandonedAt: NOW_UNIX },
     );
+    expect(db.incrementAbandonedCount.mock.calls).toEqual([['QUEUE#MODE2#global#1#2026-03-05', 2]]);
     // one PostToConnection + one DeleteConnection per entry
     expect(mockWsSend).toHaveBeenCalledTimes(4);
   });
@@ -943,12 +972,22 @@ describe('toggle-mode2 handler', () => {
       expect(db.clearActiveMode2QueueId).not.toHaveBeenCalled();
     });
 
+    it('counts the users already abandoned when it fails partway, so a retry adds only the rest', async () => {
+      db.queryQueueEntries.mockResolvedValue([
+        { pk: QUEUE, userId: 'u1', status: 'waiting' },
+        { pk: QUEUE, userId: 'u2', status: 'waiting' },
+      ]);
+      db.updateQueueEntryStatus.mockReset().mockResolvedValueOnce(true).mockRejectedValueOnce(new Error('DDB error'));
+      await handler({ body: JSON.stringify({ active: false }) });
+      expect(db.incrementAbandonedCount.mock.calls).toEqual([[QUEUE, 1]]);
+    });
+
     it('on retry, releases the pointer queue\'s users though it is already closed, then publishes and clears', async () => {
       db.scanQueuesByStatus.mockResolvedValue([]);
       db.queryQueueEntries.mockResolvedValue([{ pk: QUEUE, userId: 'u1', status: 'waiting' }]);
       db.updateQueueEntryStatus.mockResolvedValue({});
       await handler({ body: JSON.stringify({ active: false }) });
-      expect(db.updateQueueEntryStatus).toHaveBeenCalledWith(QUEUE, 'u1', 'abandoned', null, { abandonedAt: NOW_UNIX });
+      expect(db.updateQueueEntryStatus).toHaveBeenCalledWith(QUEUE, 'u1', 'abandoned', 'waiting', { abandonedAt: NOW_UNIX });
       expect(cfCommandSequence()).toEqual(['Get', 'Update', 'Publish']);
       expect(db.clearActiveMode2QueueId.mock.invocationCallOrder[0])
         .toBeGreaterThan(mockCFSend.mock.invocationCallOrder[2]);
@@ -965,7 +1004,7 @@ describe('toggle-mode2 handler', () => {
     it('resumes the same queue, counters kept, on Deactivate then Activate the same local day', async () => {
       Date.now.mockReturnValue(Date.parse('2026-07-14T14:00:00Z'));
       const first = JSON.parse((await handler({ body: JSON.stringify({ active: true }) })).body).data.queueId;
-      const storedMeta = { ...db.putQueueMeta.mock.calls[0][0], totalEntries: 40, admittedCount: 25 };
+      const storedMeta = { ...db.putQueueMeta.mock.calls[0][0], totalEntries: 40, admittedCount: 25, abandonedCount: 15 };
 
       db.getActiveMode2QueueId.mockResolvedValue(first);
       db.scanQueuesByStatus.mockResolvedValue([storedMeta]);
@@ -979,7 +1018,7 @@ describe('toggle-mode2 handler', () => {
 
       expect(first).toBe('QUEUE#MODE2#global#1#2026-07-14');
       expect(second).toBe(first);
-      expect(db.putQueueMeta.mock.calls[0][0]).toMatchObject({ pk: first, queueStatus: 'releasing', totalEntries: 40, admittedCount: 25 });
+      expect(db.putQueueMeta.mock.calls[0][0]).toMatchObject({ pk: first, queueStatus: 'releasing', totalEntries: 40, admittedCount: 25, abandonedCount: 15 });
     });
   });
 

@@ -37,6 +37,7 @@ exports.handler = async (event) => {
       openingTime: meta.openingTime,
       totalEntries: meta.totalEntries || 0,
       admittedCount: meta.admittedCount || 0,
+      abandonedCount: meta.abandonedCount || 0,
       updatedAt: meta.updatedAt,
       counts,
     }, 'Success');

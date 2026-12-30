@@ -12,12 +12,11 @@ const {
   updateQueueMetaStatus,
   scanQueuesByStatus,
   getQueueMeta,
-  queryQueueEntries,
-  updateQueueEntryStatus,
   getActiveMode2QueueId,
   setActiveMode2QueueId,
   clearActiveMode2QueueId,
 } = require('./dynamodb');
+const { abandonActiveEntries } = require('./abandon');
 const { localDate } = require('./local-time');
 const { DAYUSE, OFFERING_IDS, mode2QueuePrefix } = require('./offerings');
 const { notifyWaitingRoomChanged } = require('./notify-admin');
@@ -187,6 +186,7 @@ async function activateMode2({ offering = DAYUSE, batchSize, releaseIntervalSeco
     lastReleasedAt: previousMeta?.lastReleasedAt ?? 0,
     totalEntries: previousMeta?.totalEntries ?? 0,
     admittedCount: previousMeta?.admittedCount ?? 0,
+    abandonedCount: previousMeta?.abandonedCount ?? 0,
     facilityKey: OFFERING_IDS[offering].mode2FacilityKey,
     openingTime: previousMeta?.openingTime ?? new Date().toISOString(), // used by join handler for TTL calc
     createdAt: previousMeta?.createdAt ?? now,
@@ -244,11 +244,8 @@ async function deactivateMode2(offering = DAYUSE) {
   const endpoint = process.env.WEBSOCKET_MANAGEMENT_ENDPOINT;
   let releasedCount = 0;
   for (const pk of mode2QueueIds) {
-    const activeEntries = await queryQueueEntries(pk, { statuses: ['waiting', 'admitting'] });
-    for (const entry of activeEntries) {
-      await updateQueueEntryStatus(entry.pk, entry.userId, 'abandoned', null, { abandonedAt: now });
-      releasedCount++;
-    }
+    const { entries: activeEntries, abandonedCount } = await abandonActiveEntries(pk, now);
+    releasedCount += abandonedCount;
     if (endpoint && activeEntries.length > 0) {
       const {
         ApiGatewayManagementApiClient,
