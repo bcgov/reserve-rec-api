@@ -18,6 +18,7 @@ jest.mock('/opt/base', () => ({
 }));
 
 jest.mock('../../src/handlers/waiting-room/utils/dynamodb', () => ({
+  buildQueueId: jest.requireActual('../../src/handlers/waiting-room/utils/dynamodb').buildQueueId,
   getQueueEntry: jest.fn(),
   updateQueueEntryStatus: jest.fn(),
 }));
@@ -290,6 +291,7 @@ describe('Heartbeat handler', () => {
   it.each([
     ['facility', { fk: 'other-park#camping#standard' }],
     ['date', { dk: '2025-06-16' }],
+    ['mode', { fk: 'MODE2#global#1' }],
   ])('refuses without extending when the cookie is for another %s', async (_, otherQueue) => {
     getRequestClaimsFromEvent.mockReturnValue({ sub: 'user-sub-123' });
     token.parseAdmissionCookie.mockReturnValue('valid-token');
@@ -302,5 +304,32 @@ describe('Heartbeat handler', () => {
     expect(result.statusCode).toBe(403);
     expect(JSON.parse(result.body).code).toBe('QUEUE_MISMATCH');
     expect(db.updateQueueEntryStatus).not.toHaveBeenCalled();
+  });
+
+  it('leaves the cookie of a newer queue set when a stale tab names an abandoned one', async () => {
+    getRequestClaimsFromEvent.mockReturnValue({ sub: 'user-sub-123' });
+    token.parseAdmissionCookie.mockReturnValue('valid-token');
+    token.validateToken.mockReturnValue({ ...validPayload, fk: 'other-park#camping#standard' });
+    db.getQueueEntry.mockResolvedValue({ ...admittedEntry, status: 'abandoned' });
+
+    const result = await handler(makeEvent());
+
+    expect(result.statusCode).toBe(403);
+    expect(JSON.parse(result.body).code).toBe('QUEUE_MISMATCH');
+    expect(result.headers['Set-Cookie']).toBeUndefined();
+  });
+
+  it.each(['MODE2#global#1', 'MODE2#backcountry#1'])('extends a %s admission', async (facilityKey) => {
+    const queueId = `QUEUE#${facilityKey}#2025-06-15`;
+    getRequestClaimsFromEvent.mockReturnValue({ sub: 'user-sub-123' });
+    token.parseAdmissionCookie.mockReturnValue('valid-token');
+    token.validateToken.mockReturnValue({ ...validPayload, fk: facilityKey });
+    db.getQueueEntry.mockResolvedValue({ ...admittedEntry, pk: queueId, facilityKey });
+    db.updateQueueEntryStatus.mockResolvedValue(true);
+
+    const result = await handler(makeEvent({ body: JSON.stringify({ queueId }) }));
+
+    expect(result.statusCode).toBe(200);
+    expect(db.updateQueueEntryStatus.mock.calls[0][0]).toBe(queueId);
   });
 });
