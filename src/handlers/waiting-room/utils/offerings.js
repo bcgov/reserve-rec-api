@@ -44,7 +44,7 @@ function parseOffering(value) {
   return value;
 }
 
-/** Prefix of every Mode 2 queue id of an offering, one per local date. */
+/** Prefix of every Mode 2 queue id of an offering, one per activation. */
 function mode2QueuePrefix(offering) {
   return `QUEUE#${OFFERING_IDS[offering].mode2FacilityKey}#`;
 }

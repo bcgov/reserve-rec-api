@@ -54,8 +54,8 @@ async function turnOffIfDue(offering, nowMs) {
   } catch (err) {
     error = err;
   }
-  // The queue id ends in the local date it was turned on; that date's run item records the off.
-  const runDate = queueId.split('#').pop();
+  // The queue id's last part starts with the local date it was turned on; that date's run item records the off.
+  const runDate = queueId.split('#').pop().slice(0, 10);
   const run = await getMode2Run(runDate, offering);
   const recordOff = run?.on && run.queueId === queueId
     ? result => recordMode2Run(runDate, 'off', result, { scheduleId: run.scheduleId, queueId }, offering)

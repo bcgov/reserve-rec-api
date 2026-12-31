@@ -66,7 +66,7 @@ async function createQueueMeta(item) {
 
 /**
  * Creates or overwrites a Queue Meta record (unconditional).
- * Used for re-activating Mode 2 queues on the same day without a condition error.
+ * Used to give a Mode 2 queue that is already on new settings without a condition error.
  */
 async function putQueueMeta(item) {
   await getClient().send(new PutItemCommand({

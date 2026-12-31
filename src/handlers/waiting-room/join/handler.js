@@ -174,12 +174,13 @@ exports.handler = async (event, context) => {
     // Joining here abandons any place held in another queue of the same offering; only once every check has passed.
     for (const entry of existingEntries.filter(e => facilityScope(e.facilityKey).off === offering)) {
       await abandonQueueEntry(entry.pk, userId);
-      await incrementAbandonedCount(entry.pk, 1);
+      // Someone already let in stays in that queue's admitted total only.
+      if (entry.status !== 'admitted') await incrementAbandonedCount(entry.pk, 1);
       logger.info(`Abandoned previous queue entry: ${entry.pk} for user ${userId}`);
     }
 
     // Entry expires 25 hours after the later of opening time and now: a Mode 2
-    // queue keeps its openingTime across reactivations and can run past 25 h.
+    // queue keeps its openingTime when turned on again while on and can run past 25 h.
     const now = Math.floor(Date.now() / 1000);
     const openingTimeUnix = Math.floor(new Date(queueMeta.openingTime).getTime() / 1000);
     const entryTtl = Math.max(now, openingTimeUnix) + TTL_BUFFER_HOURS * 3600;

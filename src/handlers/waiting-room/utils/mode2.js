@@ -17,7 +17,7 @@ const {
   clearActiveMode2QueueId,
 } = require('./dynamodb');
 const { abandonActiveEntries } = require('./abandon');
-const { localDate } = require('./local-time');
+const { localStamp } = require('./local-time');
 const { DAYUSE, OFFERING_IDS, mode2QueuePrefix } = require('./offerings');
 const { notifyWaitingRoomChanged } = require('./notify-admin');
 
@@ -87,9 +87,10 @@ function getTargets(offering) {
 }
 
 // Names a new queue only; readers find the active one through the pointer.
-// The local date keeps one queue per local day, so a same-day re-activation resumes it.
+// The local time gives each activation its own queue; the id must still start its last part with the
+// local date (the scheduler reads it) and sort by age (the queue monitor picks the newest).
 function newMode2QueueId(offering) {
-  return `${mode2QueuePrefix(offering)}${localDate()}`;
+  return `${mode2QueuePrefix(offering)}${localStamp()}`;
 }
 
 /** ISO time `stayOnMinutes` after `baseMs`. */
@@ -159,7 +160,7 @@ async function publishViewerFunctions(targets, active, queueId, offering) {
   return published;
 }
 
-/** Turns an offering's Mode 2 on, or resumes today's queue with new settings; returns { queueId, functionNames, publishedAt }. */
+/** Turns an offering's Mode 2 on with a new queue, or gives the queue already on new settings; returns { queueId, functionNames, publishedAt }. */
 async function activateMode2({ offering = DAYUSE, batchSize, releaseIntervalSeconds, releaseMode, firstReleaseAt, autoOffAt, scheduleId }) {
   const targets = getTargets(offering);
   const activeQueueId = await getActiveMode2QueueId(offering);
@@ -169,9 +170,8 @@ async function activateMode2({ offering = DAYUSE, batchSize, releaseIntervalSeco
   const queueId = live ? activeQueueId : newMode2QueueId(offering);
   const now = Math.floor(Date.now() / 1000);
 
-  // Re-activating a same-day queue keeps its counters: entries (and their admitted
-  // status) survive across activate/deactivate, so zeroing here would desync the meta.
-  const previousMeta = live ? activeMeta : await getQueueMeta(queueId);
+  // A queue that is already on keeps its entries, so it keeps its counters too.
+  const previousMeta = live ? activeMeta : null;
 
   await putQueueMeta({
     pk: queueId,
@@ -210,6 +210,10 @@ async function activateMode2({ offering = DAYUSE, batchSize, releaseIntervalSeco
       await updateQueueMetaStatus(queueId, 'closed').catch(e =>
         logger.error('mode2: failed to undo DynamoDB queue after CF error:', e.message)
       );
+      // A retry opens another queue, so nothing would reach anyone who joined this one meanwhile.
+      await releaseWaitingUsers(queueId, now).catch(e =>
+        logger.error(`mode2: failed to release the users waiting in ${queueId} after CF error:`, e.message)
+      );
       // Point back at the earlier queue, if any, so an unfinished off is still retried.
       const restorePointer = live ? Promise.resolve()
         : activeQueueId ? setActiveMode2QueueId(activeQueueId) : clearActiveMode2QueueId(offering);
@@ -219,8 +223,43 @@ async function activateMode2({ offering = DAYUSE, batchSize, releaseIntervalSeco
     }
     throw cfErr;
   }
+  // The pointer has moved on from a queue whose off failed partway, so no retry will reach its waiting users.
+  if (activeQueueId && !live) {
+    await releaseWaitingUsers(activeQueueId, now).catch(e =>
+      logger.error(`mode2: failed to release the users still waiting in ${activeQueueId}:`, e.message)
+    );
+  }
   await notifyWaitingRoomChanged({ offering, id: queueId });
   return { queueId, functionNames, publishedAt: now };
+}
+
+/** Abandons everyone still waiting in a closed queue, tells their pages and drops their connections. Returns how many. */
+async function releaseWaitingUsers(queueId, now) {
+  const { entries, abandonedCount } = await abandonActiveEntries(queueId, now);
+  const endpoint = process.env.WEBSOCKET_MANAGEMENT_ENDPOINT;
+  if (endpoint && entries.length > 0) {
+    const {
+      ApiGatewayManagementApiClient,
+      PostToConnectionCommand,
+      DeleteConnectionCommand,
+    } = require('@aws-sdk/client-apigatewaymanagementapi');
+    const wsClient = new ApiGatewayManagementApiClient({ endpoint });
+    const closedMsg = Buffer.from(JSON.stringify({ type: 'queueClosed' }));
+    for (const entry of entries) {
+      if (!entry.connectionId) continue;
+      try {
+        await wsClient.send(new PostToConnectionCommand({ ConnectionId: entry.connectionId, Data: closedMsg }));
+      } catch (err) {
+        logger.warn(`Could not push queueClosed to ${entry.connectionId}: ${describeError(err)}`);
+      }
+      try {
+        await wsClient.send(new DeleteConnectionCommand({ ConnectionId: entry.connectionId }));
+      } catch (err) {
+        logger.warn(`Could not delete connection ${entry.connectionId}: ${describeError(err)}`);
+      }
+    }
+  }
+  return abandonedCount;
 }
 
 /** Turns an offering's Mode 2 off: closes its releasing Mode 2 queues, tells waiting users, publishes the pass-through. */
@@ -241,33 +280,9 @@ async function deactivateMode2(offering = DAYUSE) {
 
   // The gate is about to open, so tell waiting users to bypass rather than wait
   // for a release that never comes (as close-queue.js does).
-  const endpoint = process.env.WEBSOCKET_MANAGEMENT_ENDPOINT;
   let releasedCount = 0;
   for (const pk of mode2QueueIds) {
-    const { entries: activeEntries, abandonedCount } = await abandonActiveEntries(pk, now);
-    releasedCount += abandonedCount;
-    if (endpoint && activeEntries.length > 0) {
-      const {
-        ApiGatewayManagementApiClient,
-        PostToConnectionCommand,
-        DeleteConnectionCommand,
-      } = require('@aws-sdk/client-apigatewaymanagementapi');
-      const wsClient = new ApiGatewayManagementApiClient({ endpoint });
-      const closedMsg = Buffer.from(JSON.stringify({ type: 'queueClosed' }));
-      for (const entry of activeEntries) {
-        if (!entry.connectionId) continue;
-        try {
-          await wsClient.send(new PostToConnectionCommand({ ConnectionId: entry.connectionId, Data: closedMsg }));
-        } catch (err) {
-          logger.warn(`Could not push queueClosed to ${entry.connectionId}: ${describeError(err)}`);
-        }
-        try {
-          await wsClient.send(new DeleteConnectionCommand({ ConnectionId: entry.connectionId }));
-        } catch (err) {
-          logger.warn(`Could not delete connection ${entry.connectionId}: ${describeError(err)}`);
-        }
-      }
-    }
+    releasedCount += await releaseWaitingUsers(pk, now);
   }
 
   const functionNames = await publishViewerFunctions(targets, false, activeQueueId, offering);

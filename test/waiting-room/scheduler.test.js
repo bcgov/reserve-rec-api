@@ -32,8 +32,8 @@ const { activateMode2, deactivateMode2 } = require('../../src/handlers/waiting-r
 const { handler } = require('../../src/handlers/waiting-room/admin/mode2-scheduler');
 
 const MIN = 60 * 1000;
-const QUEUE_ID = 'QUEUE#MODE2#global#1#2026-12-17';
-const BC_QUEUE_ID = 'QUEUE#MODE2#backcountry#1#2026-12-17';
+const QUEUE_ID = 'QUEUE#MODE2#global#1#2026-12-17-065500';
+const BC_QUEUE_ID = 'QUEUE#MODE2#backcountry#1#2026-12-17-065500';
 
 const daily = {
   scheduleId: 'daily-1',

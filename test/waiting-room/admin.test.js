@@ -640,10 +640,12 @@ describe('toggle-mode2 handler', () => {
   });
 
   it('activates Mode 2 (active: true) — creates DynamoDB queue record', async () => {
-    // Re-activating a same-day queue: counters come from the stored meta record
+    // Activating while already on: counters come from the live queue's record
+    db.getActiveMode2QueueId.mockResolvedValue('QUEUE#MODE2#global#1#2026-03-05-090000');
     db.getQueueMeta.mockResolvedValue({
-      totalEntries: 2,
+      totalEntries: 4,
       admittedCount: 1,
+      abandonedCount: 2,
       lastReleasedAt: 0,
       openingTime: '2026-03-05T17:00:00.000Z',
       createdAt: 1700000000,
@@ -664,8 +666,9 @@ describe('toggle-mode2 handler', () => {
     expect(queueArg.releaseIntervalSeconds).toBe(300);
     expect(queueArg.lastReleasedAt).toBe(0);
     // counters from the existing meta are preserved, not zeroed
-    expect(queueArg.totalEntries).toBe(2);
+    expect(queueArg.totalEntries).toBe(4);
     expect(queueArg.admittedCount).toBe(1);
+    expect(queueArg.abandonedCount).toBe(2);
     expect(queueArg.openingTime).toBe('2026-03-05T17:00:00.000Z');
   });
 
@@ -923,16 +926,16 @@ describe('toggle-mode2 handler', () => {
       expect(db.clearActiveMode2QueueId).not.toHaveBeenCalled();
     });
 
-    it('opens today\'s queue, not the closed one a stale pointer names', async () => {
+    it('opens a new queue, not the closed one a stale pointer names', async () => {
       db.getActiveMode2QueueId.mockResolvedValue('QUEUE#MODE2#global#1#2023-11-13');
       db.getQueueMeta.mockImplementation(async id => (id === 'QUEUE#MODE2#global#1#2023-11-13'
         ? { pk: id, queueStatus: 'closed', totalEntries: 9, admittedCount: 4 } : undefined));
 
       const res = await handler({ body: JSON.stringify({ active: true }) });
 
-      expect(JSON.parse(res.body).data.queueId).toBe('QUEUE#MODE2#global#1#2023-11-14');
-      expect(db.putQueueMeta.mock.calls[0][0]).toMatchObject({ pk: 'QUEUE#MODE2#global#1#2023-11-14', totalEntries: 0 });
-      expect(db.setActiveMode2QueueId).toHaveBeenCalledWith('QUEUE#MODE2#global#1#2023-11-14');
+      expect(JSON.parse(res.body).data.queueId).toBe('QUEUE#MODE2#global#1#2023-11-14-151320');
+      expect(db.putQueueMeta.mock.calls[0][0]).toMatchObject({ pk: 'QUEUE#MODE2#global#1#2023-11-14-151320', totalEntries: 0 });
+      expect(db.setActiveMode2QueueId).toHaveBeenCalledWith('QUEUE#MODE2#global#1#2023-11-14-151320');
     });
 
     it('closes the new queue and points back at the stale one when the CloudFront update fails', async () => {
@@ -943,7 +946,7 @@ describe('toggle-mode2 handler', () => {
 
       await handler({ body: JSON.stringify({ active: true }) });
 
-      expect(db.updateQueueMetaStatus).toHaveBeenCalledWith('QUEUE#MODE2#global#1#2023-11-14', 'closed');
+      expect(db.updateQueueMetaStatus).toHaveBeenCalledWith('QUEUE#MODE2#global#1#2023-11-14-151320', 'closed');
       expect(db.setActiveMode2QueueId).toHaveBeenLastCalledWith('QUEUE#MODE2#global#1#2023-11-13');
       expect(db.clearActiveMode2QueueId).not.toHaveBeenCalled();
     });
@@ -994,14 +997,14 @@ describe('toggle-mode2 handler', () => {
     });
   });
 
-  describe('queue id and same-day resume', () => {
-    it('names the queue for the local date, not the UTC one, at 17:30 local', async () => {
+  describe('queue id', () => {
+    it('names the queue for the local date and time, not the UTC one, at 17:30 local', async () => {
       Date.now.mockReturnValue(Date.parse('2026-07-15T00:30:00Z'));
       const res = await handler({ body: JSON.stringify({ active: true }) });
-      expect(JSON.parse(res.body).data.queueId).toBe('QUEUE#MODE2#global#1#2026-07-14');
+      expect(JSON.parse(res.body).data.queueId).toBe('QUEUE#MODE2#global#1#2026-07-14-173000');
     });
 
-    it('resumes the same queue, counters kept, on Deactivate then Activate the same local day', async () => {
+    it('starts a new queue at zero on Deactivate then Activate the same local day', async () => {
       Date.now.mockReturnValue(Date.parse('2026-07-14T14:00:00Z'));
       const first = JSON.parse((await handler({ body: JSON.stringify({ active: true }) })).body).data.queueId;
       const storedMeta = { ...db.putQueueMeta.mock.calls[0][0], totalEntries: 40, admittedCount: 25, abandonedCount: 15 };
@@ -1016,9 +1019,33 @@ describe('toggle-mode2 handler', () => {
       db.putQueueMeta.mockClear();
       const second = JSON.parse((await handler({ body: JSON.stringify({ active: true }) })).body).data.queueId;
 
-      expect(first).toBe('QUEUE#MODE2#global#1#2026-07-14');
-      expect(second).toBe(first);
-      expect(db.putQueueMeta.mock.calls[0][0]).toMatchObject({ pk: first, queueStatus: 'releasing', totalEntries: 40, admittedCount: 25, abandonedCount: 15 });
+      expect(first).toBe('QUEUE#MODE2#global#1#2026-07-14-070000');
+      expect(second).toBe('QUEUE#MODE2#global#1#2026-07-14-173000');
+      expect(db.putQueueMeta).toHaveBeenCalledTimes(1);
+      expect(db.putQueueMeta.mock.calls[0][0]).toMatchObject({ pk: second, queueStatus: 'releasing', totalEntries: 0, admittedCount: 0, abandonedCount: 0 });
+    });
+
+    it('releases anyone who joined a queue whose turn-on then failed', async () => {
+      db.queryQueueEntries.mockImplementation(async pk => [{ pk, userId: 'u1', status: 'waiting' }]);
+      db.updateQueueEntryStatus.mockResolvedValue(true);
+      mockCFSend.mockRejectedValue(new Error('CF error'));
+      const res = await handler({ body: JSON.stringify({ active: true }) });
+      expect(res.statusCode).toBe(500);
+      const { pk } = db.putQueueMeta.mock.calls[0][0];
+      expect(db.updateQueueEntryStatus).toHaveBeenCalledWith(pk, 'u1', 'abandoned', 'waiting', { abandonedAt: NOW_UNIX });
+      expect(db.incrementAbandonedCount).toHaveBeenCalledWith(pk, 1);
+    });
+
+    it('releases the users an unfinished off left waiting, as the pointer moves to the new queue', async () => {
+      const old = 'QUEUE#MODE2#global#1#2026-07-14-070000';
+      db.getActiveMode2QueueId.mockResolvedValue(old);
+      db.getQueueMeta.mockResolvedValue({ pk: old, queueStatus: 'closed' });
+      db.queryQueueEntries.mockResolvedValue([{ pk: old, userId: 'u1', status: 'waiting' }]);
+      db.updateQueueEntryStatus.mockResolvedValue(true);
+      const res = await handler({ body: JSON.stringify({ active: true }) });
+      expect(res.statusCode).toBe(200);
+      expect(db.updateQueueEntryStatus).toHaveBeenCalledWith(old, 'u1', 'abandoned', 'waiting', { abandonedAt: NOW_UNIX });
+      expect(db.incrementAbandonedCount).toHaveBeenCalledWith(old, 1);
     });
   });
 
