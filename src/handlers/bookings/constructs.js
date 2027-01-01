@@ -110,6 +110,10 @@ class AdminBookingsConstruct extends LambdaConstruct {
         transDataBasicRead: true,
       }
     );
+    // The page token key is derived from this secret; no other bookings Lambda gets it
+    if (props?.pageTokenSecret) {
+      this.bookingsAdminUserGetFunction.addEnvironment('QR_SECRET_KEY', props.pageTokenSecret);
+    }
 
     // GET /bookings/admin/user/{userId}
     this.bookingsAdminUserByUserIdResource.addMethod('GET', new apigw.LambdaIntegration(this.bookingsAdminUserGetFunction), {
