@@ -165,6 +165,16 @@ describe('WaitingRoom JOIN handler', () => {
     expect(db.putQueueEntry).toHaveBeenCalled();
   });
 
+  it('does not count someone the other queue already let in as abandoned', async () => {
+    const admitted = { pk: 'QUEUE#other#camping#sites#2025-06-16', facilityKey: 'other#camping#sites', status: 'admitted' };
+    db.queryEntriesByUserId.mockResolvedValue([admitted]);
+
+    await handler(makeEvent(), {});
+    expect(db.abandonQueueEntry).toHaveBeenCalledWith(admitted.pk, 'test-user-123');
+    expect(db.incrementAbandonedCount).not.toHaveBeenCalled();
+    expect(db.putQueueEntry).toHaveBeenCalled();
+  });
+
   it("keeps a place held in another offering's queue", async () => {
     const dayUseEntry = { pk: 'QUEUE#other#camping#sites#2025-06-16', facilityKey: 'other#camping#sites', status: 'waiting' };
     db.queryEntriesByUserId.mockResolvedValue([dayUseEntry]);

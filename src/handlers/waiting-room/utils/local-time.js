@@ -13,6 +13,11 @@ function localDate(ms = Date.now()) {
   return new Date(ms - OFFSET_MS).toISOString().slice(0, 10);
 }
 
+/** Local date and time (YYYY-MM-DD-HHMMSS) of an instant, for ids. */
+function localStamp(ms = Date.now()) {
+  return new Date(ms - OFFSET_MS).toISOString().slice(0, 19).replace('T', '-').replace(/:/g, '');
+}
+
 /** Local date and time (YYYY-MM-DD HH:MM) of an instant, for messages. */
 function localDateTime(ms) {
   return new Date(ms - OFFSET_MS).toISOString().slice(0, 16).replace('T', ' ');
@@ -35,4 +40,4 @@ function isLocalTime(value) {
   return typeof value === 'string' && TIME_RE.test(value);
 }
 
-module.exports = { localDate, localDateTime, localToUtcMs, addDays, isLocalDate, isLocalTime };
+module.exports = { localDate, localStamp, localDateTime, localToUtcMs, addDays, isLocalDate, isLocalTime };

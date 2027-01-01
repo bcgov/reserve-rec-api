@@ -42,7 +42,7 @@ async function restoreMode2Pointer(releasingQueues, offering) {
   if (mode2QueueIds.length === 0) return null;
   try {
     if (await getActiveMode2QueueId(offering)) return null;
-    // Ids end in their creation date, so the last sorts newest.
+    // Ids end in their creation date and time, so the last sorts newest.
     const queueId = mode2QueueIds[mode2QueueIds.length - 1];
     if (!(await restoreActiveMode2QueueId(queueId))) return null;
     logger.warn(`Queue Monitor: ${offering} Mode 2 pointer was missing, restored to ${queueId}`);

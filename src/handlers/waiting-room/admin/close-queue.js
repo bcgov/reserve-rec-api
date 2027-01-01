@@ -1,7 +1,8 @@
 'use strict';
 
 const { Exception, logger, sendResponse, checkAuthContext } = require('/opt/base');
-const { getQueueMeta, updateQueueMetaStatus, queryQueueEntries, updateQueueEntryStatus } = require('../utils/dynamodb');
+const { getQueueMeta, updateQueueMetaStatus } = require('../utils/dynamodb');
+const { abandonActiveEntries } = require('../utils/abandon');
 const { queueOffering } = require('../utils/offerings');
 const { notifyWaitingRoomChanged } = require('../utils/notify-admin');
 
@@ -31,14 +32,8 @@ exports.handler = async (event) => {
     await updateQueueMetaStatus(queueId, 'closed');
 
     // Abandon all active entries
-    const activeEntries = await queryQueueEntries(queueId, { statuses: ['waiting', 'admitting'] });
     const now = Math.floor(Date.now() / 1000);
-    let abandonedCount = 0;
-
-    for (const entry of activeEntries) {
-      await updateQueueEntryStatus(entry.pk, entry.userId, 'abandoned', null, { abandonedAt: now });
-      abandonedCount++;
-    }
+    const { entries: activeEntries, abandonedCount } = await abandonActiveEntries(queueId, now);
 
     // Notify each active client that the queue was force-closed, then disconnect.
     // Without the message, the client's onclose just reconnects and the user keeps
