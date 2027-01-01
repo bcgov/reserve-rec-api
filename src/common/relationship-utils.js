@@ -859,6 +859,19 @@ async function getActivityFacilityLinks(collectionId, activityType, activityId) 
 }
 
 /**
+ * Activities linked to a facility, from the facility's rel items.
+ *
+ * @param {string} facilityKey - collectionId::facilityType::facilityId
+ * @returns {Promise<Array<{pk: string, sk: string}>>} activity keys
+ */
+async function getFacilityActivityLinks(facilityKey) {
+  const res = await getRelationshipsByPk(`rel::facility::${facilityKey}`, "activity", { paginated: false });
+  return (res?.items || [])
+    .filter((item) => item.pk2?.startsWith("activity::"))
+    .map((item) => ({ pk: item.pk2, sk: item.sk2 }));
+}
+
+/**
  * Writes one audit entry per relationship added or removed, keyed by the
  * relationship item and recording both ends of the link.
  *
@@ -915,6 +928,7 @@ module.exports = {
   batchWriteRelationships,
   FIELD_TO_SCHEMA,
   getActivityFacilityLinks,
+  getFacilityActivityLinks,
   createEntityWithRelationships,
   createRelationshipItem,
   deleteEntityRelationships,
